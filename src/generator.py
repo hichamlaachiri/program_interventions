@@ -357,97 +357,169 @@ class InterventionGenerator:
             if item and item.strip() and item.strip().lower() not in ignored
         ]
 
-    def _resolve_project(self, selected_project: str | list[str]) -> str:
-        choices = self._normalize_selection(selected_project, ("all", RANDOM_OPTION))
-        if choices:
-            return self.rng.choice(choices)
-        return self.rng.choice(self.dataset.projects) if self.dataset.projects else "JLR"
+    def _known_families_set(self) -> set[str]:
+        return {f.lower() for f in self.dataset.all_families}
 
-    def _resolve_family(
+    def _known_equipment_set(self) -> set[str]:
+        return {e.lower() for e in self.dataset.all_equipment}
+
+    def _valid_families_for_project(self, project: str) -> list[str]:
+        for key, fams in self.dataset.families_by_project.items():
+            if key.lower() == project.lower():
+                return fams
+        return []
+
+    def _valid_equipment_for_project(self, project: str) -> list[str]:
+        for key, eqs in self.dataset.equipment_by_project.items():
+            if key.lower() == project.lower():
+                return eqs
+        return []
+
+    def _valid_equipment_for_project_family(self, project: str, family: str) -> list[str]:
+        pf_key = (project.lower(), family.lower())
+        pf_eqs = self.dataset.equipment_by_project_family.get(pf_key)
+        if pf_eqs:
+            return pf_eqs
+        return self._valid_equipment_for_project(project)
+
+    def _resolve_coherent_context(
         self,
-        project: str,
+        selected_project: str | list[str],
         selected_family: str | list[str],
-        use_all_families: bool,
-    ) -> str:
-        choices = self._normalize_selection(selected_family, (RANDOM_OPTION, "all families"))
-        proj_families = self.dataset.families_by_project.get(project, [])
-        if choices:
-            if not use_all_families and proj_families:
-                proj_set = {f.lower() for f in proj_families}
-                matching = [c for c in choices if c.lower() in proj_set]
-                if matching:
-                    return self.rng.choice(matching)
-            return self.rng.choice(choices)
-        pool = self.dataset.all_families if (use_all_families or not proj_families) else proj_families
-        return self.rng.choice(pool) if pool else "MEGA 551"
-
-    def _resolve_equipment(
-        self,
-        project: str,
         selected_equipment: str | list[str],
-        use_all_equipment: bool,
-        preferred: tuple[str, ...] = (),
-    ) -> str:
-        choices = self._normalize_selection(selected_equipment, (RANDOM_OPTION, "all equipment"))
-        proj_equip = self.dataset.equipment_by_project.get(project, [])
-        if choices:
-            pool = choices
-            if not use_all_equipment and proj_equip:
-                proj_set = {e.lower() for e in proj_equip}
-                matching_proj = [c for c in choices if c.lower() in proj_set]
-                if matching_proj:
-                    pool = matching_proj
-        else:
-            pool = self.dataset.all_equipment if (use_all_equipment or not proj_equip) else proj_equip
+    ) -> tuple[str, str, str]:
+        """Resolve a strictly data-consistent (Project, Family, Equipment) triplet.
 
-        if preferred and pool:
-            pool_lower = {e.lower(): e for e in pool}
-            matching = [pool_lower[p.lower()] for p in preferred if p.lower() in pool_lower]
-            if matching:
-                return self.rng.choice(matching)
-        return self.rng.choice(pool) if pool else "ROB"
+        Never assigns a Family or Equipment from one Project onto a different Project
+        (e.g. never pairs Cutting (QCC) with AMS or KIT).
+        """
+        proj_choices = self._normalize_selection(selected_project, ("all", RANDOM_OPTION))
+        fam_choices = self._normalize_selection(selected_family, (RANDOM_OPTION, "all families"))
+        eq_choices = self._normalize_selection(selected_equipment, (RANDOM_OPTION, "all equipment"))
+
+        candidate_projects = proj_choices if proj_choices else (self.dataset.projects or ["JLR"])
+        known_fams = self._known_families_set()
+        known_eqs = self._known_equipment_set()
+        fam_choices_lower = {f.lower() for f in fam_choices}
+        eq_choices_lower = {e.lower() for e in eq_choices}
+
+        # Custom user-typed values not belonging to any known project are allowed everywhere
+        custom_fams = [f for f in fam_choices if f.lower() not in known_fams]
+        custom_eqs = [e for e in eq_choices if e.lower() not in known_eqs]
+
+        # Build strictly valid (project, family, equipment) triples matching user selections
+        valid_triples: list[tuple[str, str, str]] = []
+        for proj in candidate_projects:
+            valid_fams = self._valid_families_for_project(proj)
+            if fam_choices:
+                matched_fams = [f for f in valid_fams if f.lower() in fam_choices_lower]
+                matched_fams.extend(custom_fams)
+            else:
+                matched_fams = valid_fams or (self.dataset.all_families or ["MEGA 551"])
+
+            for fam in matched_fams:
+                valid_eqs = self._valid_equipment_for_project_family(proj, fam)
+                if eq_choices:
+                    matched_eqs = [e for e in valid_eqs if e.lower() in eq_choices_lower]
+                    matched_eqs.extend(custom_eqs)
+                else:
+                    matched_eqs = valid_eqs or (self.dataset.all_equipment or ["ROB"])
+
+                for eq in matched_eqs:
+                    valid_triples.append((proj, fam, eq))
+
+        if valid_triples:
+            return self.rng.choice(valid_triples)
+
+        # Fallback if user chose a contradictory cross-project filter (e.g. Project=Cutting + Family=AMS):
+        # keep chosen Project and strictly pick its own valid Family and Equipment from M6 data.
+        resolved_proj = self.rng.choice(candidate_projects)
+        proj_fams = self._valid_families_for_project(resolved_proj)
+        if fam_choices:
+            matching_fams = [f for f in proj_fams if f.lower() in fam_choices_lower] + custom_fams
+        else:
+            matching_fams = proj_fams
+        resolved_fam = self.rng.choice(matching_fams or proj_fams or ["MEGA 551"])
+
+        pf_eqs = self._valid_equipment_for_project_family(resolved_proj, resolved_fam)
+        if eq_choices:
+            matching_eqs = [e for e in pf_eqs if e.lower() in eq_choices_lower] + custom_eqs
+        else:
+            matching_eqs = pf_eqs
+        resolved_eq = self.rng.choice(matching_eqs or pf_eqs or ["ROB"])
+
+        return resolved_proj, resolved_fam, resolved_eq
 
     def _pick_historical_candidate(
         self,
         project: str,
-        equipment_choices: list[str],
+        family: str,
+        equipment: str,
         used_keys: set[tuple[str, str]],
     ) -> HistoricalRecord | None:
         if not self.dataset.historical_records:
             return None
         proj_l = project.lower()
-        eq_set = {e.lower() for e in equipment_choices}
+        fam_l = family.lower()
+        eq_l = equipment.lower()
+        target_cats = set(_infer_categories_for_context(project, equipment)[:2])
 
-        # Prefer records matching both project and selected equipment, then project only
-        exact = [
+        # 1. Exact (project, family, equipment) match
+        exact_all = [
             rec
             for rec in self.dataset.historical_records
             if rec.project.lower() == proj_l
-            and (not eq_set or rec.equipment.lower() in eq_set)
+            and rec.family.lower() == fam_l
+            and rec.equipment.lower() == eq_l
             and (rec.issue.lower(), rec.intervention.lower()) not in used_keys
         ]
-        if exact:
-            return self.rng.choice(exact)
+        if exact_all:
+            return self.rng.choice(exact_all)
 
-        proj_only = [
+        # 2. Exact (project, equipment) match
+        exact_pe = [
             rec
             for rec in self.dataset.historical_records
             if rec.project.lower() == proj_l
+            and rec.equipment.lower() == eq_l
             and (rec.issue.lower(), rec.intervention.lower()) not in used_keys
         ]
-        if proj_only:
-            return self.rng.choice(proj_only)
+        if exact_pe:
+            return self.rng.choice(exact_pe)
+
+        # 3. Same project + compatible equipment category
+        compat = [
+            rec
+            for rec in self.dataset.historical_records
+            if rec.project.lower() == proj_l
+            and _infer_categories_for_context(rec.project, rec.equipment)[0] in target_cats
+            and (rec.issue.lower(), rec.intervention.lower()) not in used_keys
+        ]
+        if compat:
+            return self.rng.choice(compat)
 
         return None
 
     def _pick_template(
         self,
         project: str,
-        equipment_hint: str,
+        equipment: str,
         used_keys: set[tuple[str, str]],
     ) -> InterventionTemplate:
-        categories = _infer_categories_for_context(project, equipment_hint)
+        categories = _infer_categories_for_context(project, equipment)
         primary_cat = categories[0]
+        eq_l = equipment.lower()
+
+        # Prefer templates explicitly matching this equipment
+        eq_matched = [
+            t
+            for t in CURATED_TEMPLATES
+            if t.category in categories
+            and any(p.lower() == eq_l for p in t.preferred_equipment)
+            and (t.issue.lower(), t.intervention.lower()) not in used_keys
+        ]
+        if eq_matched and self.rng.random() < 0.75:
+            return self.rng.choice(eq_matched)
 
         primary_pool = [
             t
@@ -455,7 +527,7 @@ class InterventionGenerator:
             if t.category == primary_cat
             and (t.issue.lower(), t.intervention.lower()) not in used_keys
         ]
-        if primary_pool and self.rng.random() < 0.72:
+        if primary_pool and self.rng.random() < 0.75:
             return self.rng.choice(primary_pool)
 
         allowed_pool = [
@@ -490,41 +562,31 @@ class InterventionGenerator:
         use_all_equipment: bool = False,
         used_keys: set[tuple[str, str]] | None = None,
     ) -> InterventionRow:
-        """Generate a single realistic M6 intervention row."""
+        """Generate a single realistic, data-consistent M6 intervention row."""
+        _ = (use_all_families, use_all_equipment)
         used = used_keys if used_keys is not None else set()
-        resolved_project = self._resolve_project(project)
-        resolved_family = self._resolve_family(resolved_project, family, use_all_families)
-        eq_choices = self._normalize_selection(equipment, (RANDOM_OPTION, "all equipment"))
-        eq_hint = self.rng.choice(eq_choices) if eq_choices else ""
+        resolved_project, resolved_family, resolved_equipment = self._resolve_coherent_context(
+            project, family, equipment
+        )
 
-        # Blend historical M6 patterns (~40%) when available with curated templates (~60%)
-        use_history = bool(self.dataset.historical_records) and self.rng.random() < 0.40
+        # Blend historical M6 patterns (~45%) when available with curated templates (~55%)
+        use_history = bool(self.dataset.historical_records) and self.rng.random() < 0.45
         hist = (
-            self._pick_historical_candidate(resolved_project, eq_choices, used)
+            self._pick_historical_candidate(
+                resolved_project, resolved_family, resolved_equipment, used
+            )
             if use_history
             else None
         )
 
         if hist is not None:
-            resolved_equipment = self._resolve_equipment(
-                resolved_project,
-                equipment,
-                use_all_equipment,
-                preferred=(hist.equipment,) if hist.equipment else (),
-            )
             issue = hist.issue
             intervention = hist.intervention
             complexity = _infer_complexity_from_time(hist.time_minutes)
             is_hardware = _is_hardware_text(issue, intervention, resolved_equipment)
             time_minutes = self.sample_time(complexity)
         else:
-            template = self._pick_template(resolved_project, eq_hint, used)
-            resolved_equipment = self._resolve_equipment(
-                resolved_project,
-                equipment,
-                use_all_equipment,
-                preferred=template.preferred_equipment,
-            )
+            template = self._pick_template(resolved_project, resolved_equipment, used)
             issue = template.issue
             intervention = template.intervention
             is_hardware = template.is_hardware

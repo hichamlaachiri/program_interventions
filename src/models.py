@@ -117,6 +117,7 @@ class M6Dataset:
     families_by_project: dict[str, list[str]] = field(default_factory=dict)
     all_families: list[str] = field(default_factory=list)
     equipment_by_project: dict[str, list[str]] = field(default_factory=dict)
+    equipment_by_project_family: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     all_equipment: list[str] = field(default_factory=list)
     time_distribution: list[int] = field(default_factory=list)
     historical_records: list[HistoricalRecord] = field(default_factory=list)

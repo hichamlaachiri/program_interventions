@@ -303,7 +303,7 @@ class MainWindow(QMainWindow):
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(False)
-        col_widths = [54, 78, 125, 95, 125, 74, 110, 235, 290, 56, 58, 106, 130]
+        col_widths = [54, 78, 125, 95, 125, 74, 110, 235, 290, 56, 58, 106, 156]
         for idx, width in enumerate(col_widths):
             self.table.setColumnWidth(idx, width)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)

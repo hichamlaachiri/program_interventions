@@ -127,3 +127,43 @@ def test_multi_select_project_family_equipment() -> None:
         elif row.project == "Cordset":
             assert row.family == "AMS 1"
             assert row.equipment == "C-Marking"
+
+
+def test_no_cross_project_contamination() -> None:
+    dataset = build_seed_dataset()
+    gen = InterventionGenerator(dataset, rng=random.Random(2026))
+
+    # Even if user selects contradictory filters (Cutting + AMS + KIT),
+    # generator MUST keep Project/Family/Equipment strictly consistent with M6 data.
+    rows = gen.generate_batch(
+        15,
+        date_code="WK49-1",
+        programmer="HICHAM LACHIRI",
+        project=["Cutting (QCC)"],
+        family=["AMS"],
+        shift="Evning",
+        equipment=["KIT"],
+    )
+    for row in rows:
+        assert row.project == "Cutting (QCC)"
+        assert row.family in dataset.families_by_project["Cutting (QCC)"]
+        assert row.family != "AMS"
+        assert row.equipment in dataset.equipment_by_project["Cutting (QCC)"]
+        assert row.equipment != "KIT"
+
+    # When multiple projects & mixed families/equipment are selected, every row stays coherent
+    mixed_rows = gen.generate_batch(
+        20,
+        date_code="WK49-1",
+        programmer="HICHAM LACHIRI",
+        project=["Cutting (QCC)", "Cordset", "JLR"],
+        family=["AMS", "MEGA 551"],
+        shift="Evning",
+        equipment=["KIT", "C-Marking"],
+    )
+    for row in mixed_rows:
+        assert row.family in dataset.families_by_project[row.project]
+        assert row.equipment in dataset.equipment_by_project[row.project]
+        assert not (row.project == "Cutting (QCC)" and row.family == "AMS")
+        assert not (row.project == "Cutting (QCC)" and row.equipment == "KIT")
+        assert not (row.family == "AMS" and row.equipment == "KIT")

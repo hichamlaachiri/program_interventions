@@ -133,6 +133,7 @@ def load_m6_dataset(excel_path: str | Path) -> M6Dataset:
         found_families_by_project: dict[str, list[str]] = {}
         found_all_families: list[str] = []
         found_equip_by_project: dict[str, list[str]] = {}
+        found_equip_by_project_family: dict[tuple[str, str], list[str]] = {}
         found_all_equipment: list[str] = []
         time_values: list[int] = []
         records: list[HistoricalRecord] = []
@@ -170,6 +171,9 @@ def load_m6_dataset(excel_path: str | Path) -> M6Dataset:
                 found_all_equipment.append(equipment)
                 if project:
                     found_equip_by_project.setdefault(project, []).append(equipment)
+                    if family:
+                        key = (project.lower(), family.lower())
+                        found_equip_by_project_family.setdefault(key, []).append(equipment)
             if time_minutes is not None:
                 time_values.append(time_minutes)
 
@@ -186,31 +190,38 @@ def load_m6_dataset(excel_path: str | Path) -> M6Dataset:
                     )
                 )
 
-        projects = _merge_unique(DEFAULT_PROJECTS, found_projects)
+        projects = _merge_unique(found_projects, DEFAULT_PROJECTS)
         programmers = _merge_unique(DEFAULT_PROGRAMMERS, found_programmers)
         shifts = _merge_unique(DEFAULT_SHIFTS, found_shifts)
 
+        # Trust exact M6 per-project mappings when present in workbook; fallback to seed only if absent
         families_by_project: dict[str, list[str]] = {}
         all_families: list[str] = []
         for proj in projects:
-            merged_fams = _merge_unique(
-                SEED_FAMILIES_BY_PROJECT.get(proj, []),
-                found_families_by_project.get(proj, []),
-            )
-            families_by_project[proj] = merged_fams
-            all_families = _merge_unique(all_families, merged_fams)
+            if proj in found_families_by_project:
+                proj_fams = _merge_unique(found_families_by_project[proj], [])
+            else:
+                proj_fams = list(SEED_FAMILIES_BY_PROJECT.get(proj, []))
+            families_by_project[proj] = proj_fams
+            all_families = _merge_unique(all_families, proj_fams)
         all_families = _merge_unique(all_families, found_all_families)
 
         equipment_by_project: dict[str, list[str]] = {}
-        all_equipment: list[str] = list(SEED_ALL_EQUIPMENT)
+        all_equipment: list[str] = []
         for proj in projects:
-            merged_eq = _merge_unique(
-                SEED_EQUIPMENT_BY_PROJECT.get(proj, []),
-                found_equip_by_project.get(proj, []),
-            )
-            equipment_by_project[proj] = merged_eq
-            all_equipment = _merge_unique(all_equipment, merged_eq)
+            if proj in found_equip_by_project:
+                proj_eq = _merge_unique(found_equip_by_project[proj], [])
+            else:
+                proj_eq = list(SEED_EQUIPMENT_BY_PROJECT.get(proj, []))
+            equipment_by_project[proj] = proj_eq
+            all_equipment = _merge_unique(all_equipment, proj_eq)
         all_equipment = _merge_unique(all_equipment, found_all_equipment)
+        if not all_equipment:
+            all_equipment = list(SEED_ALL_EQUIPMENT)
+
+        equipment_by_project_family: dict[tuple[str, str], list[str]] = {
+            k: _merge_unique(v, []) for k, v in found_equip_by_project_family.items()
+        }
 
         return M6Dataset(
             loaded=True,
@@ -223,6 +234,7 @@ def load_m6_dataset(excel_path: str | Path) -> M6Dataset:
             families_by_project=families_by_project,
             all_families=all_families,
             equipment_by_project=equipment_by_project,
+            equipment_by_project_family=equipment_by_project_family,
             all_equipment=all_equipment,
             time_distribution=time_values if time_values else list(DEFAULT_TIME_DISTRIBUTION),
             historical_records=records,
