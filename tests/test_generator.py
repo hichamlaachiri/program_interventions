@@ -1,0 +1,98 @@
+"""Unit tests for WKxx-d date utilities and InterventionGenerator."""
+
+from __future__ import annotations
+
+import random
+from datetime import date
+
+from src.excel_service import build_seed_dataset
+from src.generator import InterventionGenerator, RANDOM_OPTION
+from src.models import format_wk_date, parse_wk_date
+
+
+def test_wk_date_format_and_parse() -> None:
+    # 2024-12-02 is Monday of ISO week 49
+    d = date(2024, 12, 2)
+    assert format_wk_date(d) == "WK49-1"
+    assert parse_wk_date("WK49-1", reference_year=2024) == d
+
+    # Sunday of ISO week 49
+    sun = date(2024, 12, 8)
+    assert format_wk_date(sun) == "WK49-7"
+    assert parse_wk_date("wk49-7", reference_year=2024) == sun
+    assert parse_wk_date("invalid") is None
+
+
+def test_generate_batch_rules_and_non_duplicates() -> None:
+    dataset = build_seed_dataset()
+    gen = InterventionGenerator(dataset, rng=random.Random(42))
+
+    rows = gen.generate_batch(
+        10,
+        date_code="WK49-1",
+        programmer="HICHAM LACHIRI",
+        project="JLR",
+        family=RANDOM_OPTION,
+        shift="Evning",
+        equipment=RANDOM_OPTION,
+    )
+
+    assert len(rows) == 10
+    seen_pairs = set()
+    for row in rows:
+        assert row.date_code == "WK49-1"
+        assert row.programmer == "HICHAM LACHIRI"
+        assert row.project == "JLR"
+        assert row.family in dataset.families_by_project["JLR"]
+        assert row.shift == "Evning"
+        assert row.equipment in dataset.equipment_by_project["JLR"]
+        assert isinstance(row.time_minutes, int) and row.time_minutes > 0
+        # Timing MUST be strictly empty
+        assert row.timing == ""
+        assert row.to_excel_values()[9] is None
+        # Maintenance Resp MUST be Y or N
+        assert row.maintenance_resp in ("Y", "N")
+        # Comment empty by default
+        assert row.to_excel_values()[11] is None
+
+        pair = (row.issue_description.lower(), row.intervention_description.lower())
+        assert pair not in seen_pairs
+        seen_pairs.add(pair)
+
+
+def test_maintenance_resp_distribution_approx_80_20() -> None:
+    dataset = build_seed_dataset()
+    gen = InterventionGenerator(dataset, rng=random.Random(123))
+
+    samples = [
+        gen.generate_one(
+            date_code="WK49-2",
+            programmer="HICHAM LACHIRI",
+            project="All",
+            family=RANDOM_OPTION,
+            shift="Morning",
+            equipment=RANDOM_OPTION,
+        )
+        for _ in range(1000)
+    ]
+
+    y_ratio = sum(1 for r in samples if r.maintenance_resp == "Y") / len(samples)
+    # Expected ~20% Y (allow reasonable Monte Carlo band 14%..28%)
+    assert 0.14 <= y_ratio <= 0.28, f"Unexpected Y ratio: {y_ratio:.3f}"
+
+
+def test_tsv_format_has_12_columns_with_empty_timing() -> None:
+    dataset = build_seed_dataset()
+    gen = InterventionGenerator(dataset, rng=random.Random(7))
+    row = gen.generate_one(
+        date_code="WK49-3",
+        programmer="HICHAM LACHIRI",
+        project="Cutting (QCC)",
+        family=RANDOM_OPTION,
+        shift="Admin",
+        equipment=RANDOM_OPTION,
+    )
+    cols = row.to_tsv_line().split("\t")
+    assert len(cols) == 12
+    assert cols[9] == ""  # Timing strictly blank
+    assert cols[11] == ""  # Comment blank

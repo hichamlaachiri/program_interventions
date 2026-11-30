@@ -1,0 +1,780 @@
+"""Main PySide6 window for M6 Shopfloor Intervention Generator & Tracker."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+from PySide6.QtCore import QDate, Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDateEdit,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.config import (
+    APP_TITLE,
+    DEFAULT_EXCEL_PATH,
+    SHAREPOINT_URL,
+    load_settings,
+    save_settings,
+)
+from src.excel_service import (
+    append_rows_to_m6,
+    format_rows_for_sharepoint,
+    load_m6_dataset,
+)
+from src.generator import InterventionGenerator, RANDOM_OPTION
+from src.models import InterventionRow, M6Dataset, format_wk_date, parse_wk_date
+
+
+PREVIEW_COLUMNS = [
+    "Select",
+    "Date",
+    "Programmer",
+    "Project",
+    "Family",
+    "Shift",
+    "Equipment",
+    "Issue Description",
+    "Intervention / Root Cause Description",
+    "Time",
+    "Timing",
+    "Maint. Resp (Y/N)",
+    "Actions",
+]
+
+
+class MainWindow(QMainWindow):
+    """Primary desktop window for generating, previewing, and saving M6 interventions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1440, 860)
+        self.setMinimumSize(1100, 680)
+
+        self.settings = load_settings()
+        self.dataset: M6Dataset = load_m6_dataset(
+            self.settings.get("excel_path", DEFAULT_EXCEL_PATH)
+        )
+        self.generator = InterventionGenerator(self.dataset)
+        self.preview_rows: list[InterventionRow] = []
+        self._syncing_date = False
+        self._updating_table = False
+
+        self._build_ui()
+        self._populate_controls_from_dataset()
+        self._update_status_badge()
+
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(16, 14, 16, 12)
+        root.setSpacing(12)
+
+        # --- Header ---
+        header_row = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+
+        title_lbl = QLabel(APP_TITLE)
+        title_lbl.setObjectName("AppTitle")
+        subtitle_lbl = QLabel(
+            "Smart shopfloor intervention generator & Excel tracker for worksheet M6"
+        )
+        subtitle_lbl.setObjectName("AppSubtitle")
+        title_box.addWidget(title_lbl)
+        title_box.addWidget(subtitle_lbl)
+
+        self.status_badge = QLabel()
+        self.status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        header_row.addLayout(title_box, 1)
+        header_row.addWidget(self.status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(header_row)
+
+        # --- Excel Path & SharePoint Card ---
+        file_card = QFrame()
+        file_card.setObjectName("Card")
+        file_layout = QHBoxLayout(file_card)
+        file_layout.setContentsMargins(12, 10, 12, 10)
+        file_layout.setSpacing(8)
+
+        path_lbl = QLabel("Local Excel Tracker:")
+        path_lbl.setObjectName("FieldLabel")
+        self.excel_path_edit = QLineEdit(
+            self.settings.get("excel_path", DEFAULT_EXCEL_PATH)
+        )
+        self.excel_path_edit.setPlaceholderText(DEFAULT_EXCEL_PATH)
+
+        self.browse_btn = QPushButton("Browse...")
+        self.browse_btn.clicked.connect(self._on_browse_excel)
+
+        self.reload_btn = QPushButton("Reload M6")
+        self.reload_btn.clicked.connect(self._on_reload_excel)
+
+        self.sharepoint_btn = QPushButton("Open SharePoint Tracker")
+        self.sharepoint_btn.setObjectName("SharePointButton")
+        self.sharepoint_btn.clicked.connect(self._on_open_sharepoint)
+
+        file_layout.addWidget(path_lbl)
+        file_layout.addWidget(self.excel_path_edit, 1)
+        file_layout.addWidget(self.browse_btn)
+        file_layout.addWidget(self.reload_btn)
+        file_layout.addWidget(self.sharepoint_btn)
+        root.addWidget(file_card)
+
+        # --- Top Control Panel Card ---
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("Card")
+        ctrl_outer = QVBoxLayout(ctrl_card)
+        ctrl_outer.setContentsMargins(14, 12, 14, 12)
+        ctrl_outer.setSpacing(10)
+
+        ctrl_title = QLabel("INTERVENTION PARAMETERS")
+        ctrl_title.setObjectName("SectionTitle")
+        ctrl_outer.addWidget(ctrl_title)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
+
+        # Row 0: Date (WKxx-d + Date Picker), Programmer, Shift
+        date_lbl = QLabel("Date (WKxx-d)")
+        date_lbl.setObjectName("FieldLabel")
+        date_container = QHBoxLayout()
+        date_container.setSpacing(6)
+        self.wk_date_edit = QLineEdit(format_wk_date(date.today()))
+        self.wk_date_edit.setFixedWidth(96)
+        self.wk_date_edit.setToolTip("ISO week format: WK<week>-<day 1..7>, e.g. WK49-1")
+        self.wk_date_edit.textChanged.connect(self._on_wk_text_changed)
+
+        self.date_picker = QDateEdit(QDate.currentDate())
+        self.date_picker.setCalendarPopup(True)
+        self.date_picker.setDisplayFormat("yyyy-MM-dd")
+        self.date_picker.dateChanged.connect(self._on_calendar_date_changed)
+
+        today_btn = QPushButton("Today")
+        today_btn.setFixedWidth(64)
+        today_btn.clicked.connect(self._on_reset_today)
+
+        date_container.addWidget(self.wk_date_edit)
+        date_container.addWidget(self.date_picker, 1)
+        date_container.addWidget(today_btn)
+
+        prog_lbl = QLabel("Programmer")
+        prog_lbl.setObjectName("FieldLabel")
+        self.programmer_combo = QComboBox()
+        self.programmer_combo.setEditable(True)
+
+        shift_lbl = QLabel("Shift")
+        shift_lbl.setObjectName("FieldLabel")
+        self.shift_combo = QComboBox()
+        self.shift_combo.setEditable(True)
+
+        grid.addWidget(date_lbl, 0, 0)
+        grid.addLayout(date_container, 1, 0)
+        grid.addWidget(prog_lbl, 0, 1)
+        grid.addWidget(self.programmer_combo, 1, 1)
+        grid.addWidget(shift_lbl, 0, 2)
+        grid.addWidget(self.shift_combo, 1, 2)
+
+        # Row 2: Project, Family (+ All Families toggle), Equipment (+ All Equipment toggle)
+        proj_lbl = QLabel("Project")
+        proj_lbl.setObjectName("FieldLabel")
+        self.project_combo = QComboBox()
+        self.project_combo.setEditable(True)
+        self.project_combo.currentTextChanged.connect(self._on_project_changed)
+
+        fam_header = QHBoxLayout()
+        fam_lbl = QLabel("Family")
+        fam_lbl.setObjectName("FieldLabel")
+        self.all_families_chk = QCheckBox("All Families")
+        self.all_families_chk.toggled.connect(self._refresh_family_options)
+        fam_header.addWidget(fam_lbl)
+        fam_header.addStretch(1)
+        fam_header.addWidget(self.all_families_chk)
+
+        self.family_combo = QComboBox()
+        self.family_combo.setEditable(True)
+
+        eq_header = QHBoxLayout()
+        eq_lbl = QLabel("Equipment")
+        eq_lbl.setObjectName("FieldLabel")
+        self.all_equipment_chk = QCheckBox("All Equipment")
+        self.all_equipment_chk.toggled.connect(self._refresh_equipment_options)
+        eq_header.addWidget(eq_lbl)
+        eq_header.addStretch(1)
+        eq_header.addWidget(self.all_equipment_chk)
+
+        self.equipment_combo = QComboBox()
+        self.equipment_combo.setEditable(True)
+
+        grid.addWidget(proj_lbl, 2, 0)
+        grid.addWidget(self.project_combo, 3, 0)
+        grid.addLayout(fam_header, 2, 1)
+        grid.addWidget(self.family_combo, 3, 1)
+        grid.addLayout(eq_header, 2, 2)
+        grid.addWidget(self.equipment_combo, 3, 2)
+
+        # Row 4: Rows to Generate + Generate Button
+        gen_bar = QHBoxLayout()
+        gen_bar.setSpacing(10)
+
+        rows_lbl = QLabel("Rows to Generate:")
+        rows_lbl.setObjectName("FieldLabel")
+        self.row_count_spin = QSpinBox()
+        self.row_count_spin.setRange(1, 20)
+        self.row_count_spin.setValue(int(self.settings.get("row_count", 3)))
+        self.row_count_spin.setFixedWidth(72)
+
+        rules_hint = QLabel(
+            "Rules: Time sampled from M6 numeric values  |  Timing = blank  |  Maint. Resp = 80% N / 20% Y"
+        )
+        rules_hint.setObjectName("AppSubtitle")
+
+        self.generate_btn = QPushButton("Generate Interventions")
+        self.generate_btn.setObjectName("PrimaryButton")
+        self.generate_btn.clicked.connect(self._on_generate)
+
+        gen_bar.addWidget(rows_lbl)
+        gen_bar.addWidget(self.row_count_spin)
+        gen_bar.addWidget(rules_hint, 1)
+        gen_bar.addWidget(self.generate_btn)
+
+        ctrl_outer.addLayout(grid)
+        ctrl_outer.addLayout(gen_bar)
+        root.addWidget(ctrl_card)
+
+        # --- Generated Preview Card ---
+        preview_card = QFrame()
+        preview_card.setObjectName("Card")
+        preview_layout = QVBoxLayout(preview_card)
+        preview_layout.setContentsMargins(14, 12, 14, 12)
+        preview_layout.setSpacing(8)
+
+        preview_header = QHBoxLayout()
+        self.preview_title = QLabel("GENERATED PREVIEW (0 rows) — Double-click any cell to edit")
+        self.preview_title.setObjectName("SectionTitle")
+
+        select_all_btn = QPushButton("Select All")
+        select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
+        deselect_all_btn = QPushButton("Deselect All")
+        deselect_all_btn.clicked.connect(lambda: self._set_all_checked(False))
+        clear_btn = QPushButton("Clear Preview")
+        clear_btn.clicked.connect(self._on_clear_preview)
+
+        preview_header.addWidget(self.preview_title, 1)
+        preview_header.addWidget(select_all_btn)
+        preview_header.addWidget(deselect_all_btn)
+        preview_header.addWidget(clear_btn)
+        preview_layout.addLayout(preview_header)
+
+        self.table = QTableWidget(0, len(PREVIEW_COLUMNS))
+        self.table.setHorizontalHeaderLabels(PREVIEW_COLUMNS)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.table.itemChanged.connect(self._on_table_item_changed)
+
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
+        col_widths = [54, 78, 125, 95, 125, 74, 110, 235, 290, 56, 58, 106, 130]
+        for idx, width in enumerate(col_widths):
+            self.table.setColumnWidth(idx, width)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+
+        preview_layout.addWidget(self.table, 1)
+        root.addWidget(preview_card, 1)
+
+        # --- Bottom Action Bar ---
+        bottom_bar = QHBoxLayout()
+        bottom_bar.setSpacing(10)
+
+        self.copy_sp_btn = QPushButton("Copy Rows for SharePoint Web Paste")
+        self.copy_sp_btn.clicked.connect(self._on_copy_sharepoint)
+
+        self.validate_btn = QPushButton("Validate && Append to M6")
+        self.validate_btn.setObjectName("SuccessButton")
+        self.validate_btn.clicked.connect(self._on_validate_append)
+
+        bottom_bar.addStretch(1)
+        bottom_bar.addWidget(self.copy_sp_btn)
+        bottom_bar.addWidget(self.validate_btn)
+        root.addLayout(bottom_bar)
+
+        self.statusBar().showMessage("Ready.")
+
+    # --- Dataset & Controls Population ---
+
+    def _populate_controls_from_dataset(self) -> None:
+        self._set_combo_items(
+            self.programmer_combo,
+            self.dataset.programmers,
+            preferred=self.settings.get("last_programmer", ""),
+        )
+        self._set_combo_items(
+            self.shift_combo,
+            self.dataset.shifts,
+            preferred=self.settings.get("last_shift", ""),
+        )
+        project_items = [*self.dataset.projects, "All"]
+        self._set_combo_items(
+            self.project_combo,
+            project_items,
+            preferred=self.settings.get("last_project", "JLR"),
+        )
+        self._refresh_family_options()
+        self._refresh_equipment_options()
+
+    @staticmethod
+    def _set_combo_items(combo: QComboBox, items: list[str], preferred: str = "") -> None:
+        current = preferred or combo.currentText()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(items)
+        if current:
+            idx = combo.findText(current, Qt.MatchFlag.MatchFixedString)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            else:
+                combo.setCurrentText(current)
+        elif items:
+            combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+
+    def _refresh_family_options(self) -> None:
+        project = self.project_combo.currentText().strip()
+        if self.all_families_chk.isChecked() or project.lower() == "all":
+            families = self.dataset.all_families
+        else:
+            families = self.dataset.families_by_project.get(project, self.dataset.all_families)
+        items = [RANDOM_OPTION, *families]
+        self._set_combo_items(self.family_combo, items, preferred=RANDOM_OPTION)
+
+    def _refresh_equipment_options(self) -> None:
+        project = self.project_combo.currentText().strip()
+        if self.all_equipment_chk.isChecked() or project.lower() == "all":
+            equipment = self.dataset.all_equipment
+        else:
+            equipment = self.dataset.equipment_by_project.get(project, self.dataset.all_equipment)
+        items = [RANDOM_OPTION, *equipment]
+        self._set_combo_items(self.equipment_combo, items, preferred=RANDOM_OPTION)
+
+    def _update_status_badge(self) -> None:
+        if self.dataset.loaded:
+            self.status_badge.setObjectName("StatusBadgeOk")
+            self.status_badge.setText(
+                f"M6 Loaded  •  {self.dataset.total_rows} rows (last row: {self.dataset.last_data_row})"
+            )
+            self.status_badge.setToolTip(self.dataset.source_path)
+        else:
+            self.status_badge.setObjectName("StatusBadgeWarn")
+            self.status_badge.setText("Excel not connected  •  Using M6 seed data")
+            self.status_badge.setToolTip(self.dataset.error_message)
+        self.status_badge.style().unpolish(self.status_badge)
+        self.status_badge.style().polish(self.status_badge)
+
+    def _persist_current_settings(self) -> None:
+        self.settings["excel_path"] = self.excel_path_edit.text().strip()
+        self.settings["last_programmer"] = self.programmer_combo.currentText().strip()
+        self.settings["last_project"] = self.project_combo.currentText().strip()
+        self.settings["last_shift"] = self.shift_combo.currentText().strip()
+        self.settings["row_count"] = self.row_count_spin.value()
+        save_settings(self.settings)
+
+    # --- Date Sync Handlers ---
+
+    def _on_calendar_date_changed(self, qdate: QDate) -> None:
+        if self._syncing_date:
+            return
+        self._syncing_date = True
+        try:
+            py_date = date(qdate.year(), qdate.month(), qdate.day())
+            self.wk_date_edit.setText(format_wk_date(py_date))
+        finally:
+            self._syncing_date = False
+
+    def _on_wk_text_changed(self, text: str) -> None:
+        if self._syncing_date:
+            return
+        parsed = parse_wk_date(text)
+        if parsed is None:
+            return
+        self._syncing_date = True
+        try:
+            self.date_picker.setDate(QDate(parsed.year, parsed.month, parsed.day))
+        finally:
+            self._syncing_date = False
+
+    def _on_reset_today(self) -> None:
+        today = date.today()
+        self._syncing_date = True
+        try:
+            self.date_picker.setDate(QDate(today.year, today.month, today.day))
+            self.wk_date_edit.setText(format_wk_date(today))
+        finally:
+            self._syncing_date = False
+
+    def _on_project_changed(self, _text: str) -> None:
+        self._refresh_family_options()
+        self._refresh_equipment_options()
+
+    # --- File & SharePoint Handlers ---
+
+    def _on_browse_excel(self) -> None:
+        current = self.excel_path_edit.text().strip()
+        start_dir = str(Path(current).parent) if current else ""
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Programmers shopfloor interventions Tracker.xlsx",
+            start_dir,
+            "Excel Workbook (*.xlsx)",
+        )
+        if selected:
+            self.excel_path_edit.setText(selected)
+            self._on_reload_excel()
+
+    def _on_reload_excel(self) -> None:
+        path = self.excel_path_edit.text().strip()
+        self.dataset = load_m6_dataset(path)
+        self.generator = InterventionGenerator(self.dataset)
+        self._populate_controls_from_dataset()
+        self._update_status_badge()
+        self._persist_current_settings()
+
+        if self.dataset.loaded:
+            self.statusBar().showMessage(
+                f"Loaded M6 from {path} ({self.dataset.total_rows} existing rows, last row {self.dataset.last_data_row}).",
+                6000,
+            )
+        else:
+            self.statusBar().showMessage(self.dataset.error_message, 6000)
+
+    def _on_open_sharepoint(self) -> None:
+        QDesktopServices.openUrl(QUrl(SHAREPOINT_URL))
+        self.statusBar().showMessage("Opened SharePoint Tracker in browser.", 4000)
+
+    # --- Generation & Preview Table ---
+
+    def _on_generate(self) -> None:
+        self._persist_current_settings()
+        count = self.row_count_spin.value()
+        new_rows = self.generator.generate_batch(
+            count,
+            date_code=self.wk_date_edit.text().strip() or format_wk_date(),
+            programmer=self.programmer_combo.currentText().strip() or "HICHAM LACHIRI",
+            project=self.project_combo.currentText().strip() or "JLR",
+            family=self.family_combo.currentText().strip(),
+            shift=self.shift_combo.currentText().strip() or "Morning",
+            equipment=self.equipment_combo.currentText().strip(),
+            use_all_families=self.all_families_chk.isChecked(),
+            use_all_equipment=self.all_equipment_chk.isChecked(),
+            existing_rows=self.preview_rows,
+        )
+        self.preview_rows.extend(new_rows)
+        self._rebuild_table()
+        self.statusBar().showMessage(
+            f"Generated {len(new_rows)} intervention row(s). Review or double-click cells to edit.",
+            5000,
+        )
+
+    def _rebuild_table(self) -> None:
+        self._updating_table = True
+        try:
+            self.table.setRowCount(len(self.preview_rows))
+            for r_idx, row in enumerate(self.preview_rows):
+                self._populate_table_row(r_idx, row)
+            checked_count = sum(1 for r in self.preview_rows if r.selected)
+            self.preview_title.setText(
+                f"GENERATED PREVIEW ({len(self.preview_rows)} rows, {checked_count} selected) — Double-click any cell to edit"
+            )
+        finally:
+            self._updating_table = False
+
+    def _populate_table_row(self, r_idx: int, row: InterventionRow) -> None:
+        # Col 0: Centered Checkbox
+        chk_container = QWidget()
+        chk_layout = QHBoxLayout(chk_container)
+        chk_layout.setContentsMargins(0, 0, 0, 0)
+        chk_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        chk = QCheckBox()
+        chk.setChecked(row.selected)
+        chk.toggled.connect(lambda checked, idx=r_idx: self._on_row_check_toggled(idx, checked))
+        chk_layout.addWidget(chk)
+        self.table.setCellWidget(r_idx, 0, chk_container)
+
+        cell_values = [
+            row.date_code,
+            row.programmer,
+            row.project,
+            row.family,
+            row.shift,
+            row.equipment,
+            row.issue_description,
+            row.intervention_description,
+            str(row.time_minutes),
+            row.timing,  # Always blank by default
+            row.maintenance_resp,
+        ]
+        for col_offset, text in enumerate(cell_values, start=1):
+            item = QTableWidgetItem(text)
+            if col_offset in (1, 5, 9, 10, 11):
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(r_idx, col_offset, item)
+
+        # Col 12: Re-roll & Remove buttons
+        act_container = QWidget()
+        act_layout = QHBoxLayout(act_container)
+        act_layout.setContentsMargins(4, 2, 4, 2)
+        act_layout.setSpacing(4)
+
+        reroll_btn = QPushButton("Re-roll")
+        reroll_btn.setObjectName("RowActionButton")
+        reroll_btn.clicked.connect(lambda _=False, idx=r_idx: self._on_reroll_row(idx))
+
+        del_btn = QPushButton("Remove")
+        del_btn.setObjectName("RowDeleteButton")
+        del_btn.clicked.connect(lambda _=False, idx=r_idx: self._on_remove_row(idx))
+
+        act_layout.addWidget(reroll_btn)
+        act_layout.addWidget(del_btn)
+        self.table.setCellWidget(r_idx, 12, act_container)
+
+    def _on_row_check_toggled(self, row_idx: int, checked: bool) -> None:
+        if 0 <= row_idx < len(self.preview_rows):
+            self.preview_rows[row_idx].selected = checked
+            checked_count = sum(1 for r in self.preview_rows if r.selected)
+            self.preview_title.setText(
+                f"GENERATED PREVIEW ({len(self.preview_rows)} rows, {checked_count} selected) — Double-click any cell to edit"
+            )
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_table:
+            return
+        r_idx = item.row()
+        c_idx = item.column()
+        if not (0 <= r_idx < len(self.preview_rows)):
+            return
+
+        row = self.preview_rows[r_idx]
+        text = item.text().strip()
+
+        if c_idx == 1:
+            row.date_code = text
+        elif c_idx == 2:
+            row.programmer = text
+        elif c_idx == 3:
+            row.project = text
+        elif c_idx == 4:
+            row.family = text
+        elif c_idx == 5:
+            row.shift = text
+        elif c_idx == 6:
+            row.equipment = text
+        elif c_idx == 7:
+            row.issue_description = text
+        elif c_idx == 8:
+            row.intervention_description = text
+        elif c_idx == 9:
+            try:
+                val = int(round(float(text)))
+                if val < 1:
+                    raise ValueError
+                row.time_minutes = val
+                self._updating_table = True
+                item.setText(str(val))
+                self._updating_table = False
+            except ValueError:
+                self._updating_table = True
+                item.setText(str(row.time_minutes))
+                self._updating_table = False
+                self.statusBar().showMessage("Time must be a positive integer (minutes).", 4000)
+        elif c_idx == 10:
+            # Keep Timing strictly empty per M6 rules
+            row.timing = ""
+            if text:
+                self._updating_table = True
+                item.setText("")
+                self._updating_table = False
+                self.statusBar().showMessage("Timing is kept blank per M6 tracker rules.", 4000)
+        elif c_idx == 11:
+            norm = text.upper()
+            if norm in ("Y", "N"):
+                row.maintenance_resp = norm
+                self._updating_table = True
+                item.setText(norm)
+                self._updating_table = False
+            else:
+                self._updating_table = True
+                item.setText(row.maintenance_resp)
+                self._updating_table = False
+                self.statusBar().showMessage("Maintenance Resp must be 'Y' or 'N'.", 4000)
+
+    def _on_reroll_row(self, row_idx: int) -> None:
+        if not (0 <= row_idx < len(self.preview_rows)):
+            return
+        existing_others = [r for i, r in enumerate(self.preview_rows) if i != row_idx]
+        used_keys = {
+            (r.issue_description.strip().lower(), r.intervention_description.strip().lower())
+            for r in existing_others
+        }
+        replacement = self.generator.generate_one(
+            date_code=self.wk_date_edit.text().strip() or format_wk_date(),
+            programmer=self.programmer_combo.currentText().strip() or "HICHAM LACHIRI",
+            project=self.project_combo.currentText().strip() or "JLR",
+            family=self.family_combo.currentText().strip(),
+            shift=self.shift_combo.currentText().strip() or "Morning",
+            equipment=self.equipment_combo.currentText().strip(),
+            use_all_families=self.all_families_chk.isChecked(),
+            use_all_equipment=self.all_equipment_chk.isChecked(),
+            used_keys=used_keys,
+        )
+        replacement.selected = self.preview_rows[row_idx].selected
+        self.preview_rows[row_idx] = replacement
+        self._rebuild_table()
+        self.statusBar().showMessage(f"Re-rolled preview row #{row_idx + 1}.", 3500)
+
+    def _on_remove_row(self, row_idx: int) -> None:
+        if 0 <= row_idx < len(self.preview_rows):
+            self.preview_rows.pop(row_idx)
+            self._rebuild_table()
+
+    def _set_all_checked(self, state: bool) -> None:
+        for row in self.preview_rows:
+            row.selected = state
+        self._rebuild_table()
+
+    def _on_clear_preview(self) -> None:
+        self.preview_rows.clear()
+        self._rebuild_table()
+
+    # --- SharePoint Copy & Excel Append ---
+
+    def _get_checked_rows(self) -> list[InterventionRow]:
+        return [row for row in self.preview_rows if row.selected]
+
+    def _on_copy_sharepoint(self) -> None:
+        checked = self._get_checked_rows()
+        if not checked:
+            QMessageBox.information(
+                self,
+                "No Rows Selected",
+                "Generate and check at least one row to copy for SharePoint Web Paste.",
+            )
+            return
+
+        tsv = format_rows_for_sharepoint(checked)
+        QApplication.clipboard().setText(tsv)
+        self.statusBar().showMessage(
+            f"Copied {len(checked)} row(s) as A:L tab-separated values for SharePoint Excel Online paste.",
+            6000,
+        )
+        QMessageBox.information(
+            self,
+            "Copied for SharePoint",
+            f"Copied {len(checked)} checked row(s) to clipboard (columns A:L, Timing blank).\n\n"
+            "In Excel Online (M6 sheet), click column A of the first empty row and press Ctrl+V.",
+        )
+
+    def _on_validate_append(self) -> None:
+        checked = self._get_checked_rows()
+        if not checked:
+            QMessageBox.information(
+                self,
+                "No Rows Selected",
+                "Please generate and check at least one row before validating.",
+            )
+            return
+
+        excel_path = self.excel_path_edit.text().strip()
+        if not excel_path:
+            QMessageBox.warning(
+                self,
+                "Missing Excel Path",
+                "Please select the local Excel file path first.",
+            )
+            return
+
+        try:
+            written_rows = append_rows_to_m6(excel_path, checked)
+        except FileNotFoundError:
+            QMessageBox.critical(
+                self,
+                "File Not Found",
+                f"Could not find Excel file:\n{excel_path}\n\n"
+                "Use 'Browse...' to select your local Programmers shopfloor interventions Tracker.xlsx.",
+            )
+            return
+        except PermissionError:
+            QMessageBox.critical(
+                self,
+                "Excel File Locked",
+                f"Permission denied while saving:\n{excel_path}\n\n"
+                "Please close the workbook in Microsoft Excel and try again.",
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(
+                self,
+                "Save Error",
+                f"Failed to append rows to M6:\n{exc}",
+            )
+            return
+
+        # Remove validated rows from preview and reload M6 stats
+        self.preview_rows = [row for row in self.preview_rows if not row.selected]
+        self._rebuild_table()
+        self._persist_current_settings()
+
+        self.dataset = load_m6_dataset(excel_path)
+        self.generator = InterventionGenerator(self.dataset)
+        self._update_status_badge()
+
+        row_list_str = (
+            f"row {written_rows[0]}"
+            if len(written_rows) == 1
+            else f"rows {written_rows[0]}–{written_rows[-1]}"
+        )
+        self.statusBar().showMessage(
+            f"Successfully appended {len(written_rows)} row(s) ({row_list_str}) to M6.",
+            7000,
+        )
+        QMessageBox.information(
+            self,
+            "Appended to M6",
+            f"Successfully appended {len(written_rows)} intervention(s) to worksheet 'M6' ({row_list_str}).\n\n"
+            f"File: {excel_path}\n"
+            "Column J (Timing) left blank and formatting cloned from the previous row.",
+        )
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._persist_current_settings()
+        super().closeEvent(event)
