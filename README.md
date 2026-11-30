@@ -21,11 +21,12 @@ Modern dark-mode Windows desktop application (`PySide6` + `openpyxl`) for genera
 
 ## Quick Start (Windows)
 
-Double-click **`run_app.bat`**, or run manually in PowerShell / CMD:
+Double-click **`run_app.bat`** (it automatically creates a lightweight virtual environment in `%LOCALAPPDATA%\m6_tracker_venv` — avoiding OneDrive sync and Windows long-path issues — installs `PySide6-Essentials` + `openpyxl`, and launches the app).
+
+Or run manually in PowerShell:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\activate
-pip install -r requirements.txt
-python main.py
+python -m venv "$env:LOCALAPPDATA\m6_tracker_venv"
+& "$env:LOCALAPPDATA\m6_tracker_venv\Scripts\python.exe" -m pip install -r requirements.txt
+& "$env:LOCALAPPDATA\m6_tracker_venv\Scripts\python.exe" main.py
 ```
