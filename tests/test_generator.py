@@ -96,3 +96,34 @@ def test_tsv_format_has_12_columns_with_empty_timing() -> None:
     assert len(cols) == 12
     assert cols[9] == ""  # Timing strictly blank
     assert cols[11] == ""  # Comment blank
+
+
+def test_multi_select_project_family_equipment() -> None:
+    dataset = build_seed_dataset()
+    gen = InterventionGenerator(dataset, rng=random.Random(99))
+
+    chosen_projects = ["JLR", "Cordset"]
+    chosen_families = ["MEGA 551", "AMS 1"]
+    chosen_equipment = ["ROB 1", "C-Marking"]
+
+    rows = gen.generate_batch(
+        12,
+        date_code="WK49-4",
+        programmer="HICHAM LACHIRI",
+        project=chosen_projects,
+        family=chosen_families,
+        shift="Morning",
+        equipment=chosen_equipment,
+    )
+
+    assert len(rows) == 12
+    for row in rows:
+        assert row.project in chosen_projects
+        assert row.family in chosen_families
+        assert row.equipment in chosen_equipment
+        if row.project == "JLR":
+            assert row.family == "MEGA 551"
+            assert row.equipment == "ROB 1"
+        elif row.project == "Cordset":
+            assert row.family == "AMS 1"
+            assert row.equipment == "C-Marking"

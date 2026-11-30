@@ -345,37 +345,61 @@ class InterventionGenerator:
         prob_y = 0.35 if is_hardware else 0.10
         return "Y" if self.rng.random() < prob_y else "N"
 
-    def _resolve_project(self, selected_project: str) -> str:
-        clean = selected_project.strip()
-        if not clean or clean.lower() in ("all", RANDOM_OPTION.lower()):
-            return self.rng.choice(self.dataset.projects) if self.dataset.projects else "JLR"
-        return clean
+    @staticmethod
+    def _normalize_selection(value: str | list[str] | None, ignore_tokens: tuple[str, ...]) -> list[str]:
+        if value is None:
+            return []
+        raw_list = [value] if isinstance(value, str) else list(value)
+        ignored = {tok.lower() for tok in ignore_tokens}
+        return [
+            item.strip()
+            for item in raw_list
+            if item and item.strip() and item.strip().lower() not in ignored
+        ]
+
+    def _resolve_project(self, selected_project: str | list[str]) -> str:
+        choices = self._normalize_selection(selected_project, ("all", RANDOM_OPTION))
+        if choices:
+            return self.rng.choice(choices)
+        return self.rng.choice(self.dataset.projects) if self.dataset.projects else "JLR"
 
     def _resolve_family(
         self,
         project: str,
-        selected_family: str,
+        selected_family: str | list[str],
         use_all_families: bool,
     ) -> str:
-        clean = selected_family.strip()
-        if clean and clean.lower() not in (RANDOM_OPTION.lower(), "all families"):
-            return clean
+        choices = self._normalize_selection(selected_family, (RANDOM_OPTION, "all families"))
         proj_families = self.dataset.families_by_project.get(project, [])
+        if choices:
+            if not use_all_families and proj_families:
+                proj_set = {f.lower() for f in proj_families}
+                matching = [c for c in choices if c.lower() in proj_set]
+                if matching:
+                    return self.rng.choice(matching)
+            return self.rng.choice(choices)
         pool = self.dataset.all_families if (use_all_families or not proj_families) else proj_families
         return self.rng.choice(pool) if pool else "MEGA 551"
 
     def _resolve_equipment(
         self,
         project: str,
-        selected_equipment: str,
+        selected_equipment: str | list[str],
         use_all_equipment: bool,
         preferred: tuple[str, ...] = (),
     ) -> str:
-        clean = selected_equipment.strip()
-        if clean and clean.lower() not in (RANDOM_OPTION.lower(), "all equipment"):
-            return clean
+        choices = self._normalize_selection(selected_equipment, (RANDOM_OPTION, "all equipment"))
         proj_equip = self.dataset.equipment_by_project.get(project, [])
-        pool = self.dataset.all_equipment if (use_all_equipment or not proj_equip) else proj_equip
+        if choices:
+            pool = choices
+            if not use_all_equipment and proj_equip:
+                proj_set = {e.lower() for e in proj_equip}
+                matching_proj = [c for c in choices if c.lower() in proj_set]
+                if matching_proj:
+                    pool = matching_proj
+        else:
+            pool = self.dataset.all_equipment if (use_all_equipment or not proj_equip) else proj_equip
+
         if preferred and pool:
             pool_lower = {e.lower(): e for e in pool}
             matching = [pool_lower[p.lower()] for p in preferred if p.lower() in pool_lower]
@@ -386,20 +410,20 @@ class InterventionGenerator:
     def _pick_historical_candidate(
         self,
         project: str,
-        equipment: str,
+        equipment_choices: list[str],
         used_keys: set[tuple[str, str]],
     ) -> HistoricalRecord | None:
         if not self.dataset.historical_records:
             return None
         proj_l = project.lower()
-        eq_l = equipment.lower()
+        eq_set = {e.lower() for e in equipment_choices}
 
-        # Prefer records matching both project and equipment, then project only
+        # Prefer records matching both project and selected equipment, then project only
         exact = [
             rec
             for rec in self.dataset.historical_records
             if rec.project.lower() == proj_l
-            and (not eq_l or eq_l in (RANDOM_OPTION.lower(), "all equipment") or rec.equipment.lower() == eq_l)
+            and (not eq_set or rec.equipment.lower() in eq_set)
             and (rec.issue.lower(), rec.intervention.lower()) not in used_keys
         ]
         if exact:
@@ -419,10 +443,10 @@ class InterventionGenerator:
     def _pick_template(
         self,
         project: str,
-        equipment: str,
+        equipment_hint: str,
         used_keys: set[tuple[str, str]],
     ) -> InterventionTemplate:
-        categories = _infer_categories_for_context(project, equipment)
+        categories = _infer_categories_for_context(project, equipment_hint)
         primary_cat = categories[0]
 
         primary_pool = [
@@ -458,10 +482,10 @@ class InterventionGenerator:
         *,
         date_code: str,
         programmer: str,
-        project: str,
-        family: str,
+        project: str | list[str],
+        family: str | list[str],
         shift: str,
-        equipment: str,
+        equipment: str | list[str],
         use_all_families: bool = False,
         use_all_equipment: bool = False,
         used_keys: set[tuple[str, str]] | None = None,
@@ -470,11 +494,13 @@ class InterventionGenerator:
         used = used_keys if used_keys is not None else set()
         resolved_project = self._resolve_project(project)
         resolved_family = self._resolve_family(resolved_project, family, use_all_families)
+        eq_choices = self._normalize_selection(equipment, (RANDOM_OPTION, "all equipment"))
+        eq_hint = self.rng.choice(eq_choices) if eq_choices else ""
 
         # Blend historical M6 patterns (~40%) when available with curated templates (~60%)
         use_history = bool(self.dataset.historical_records) and self.rng.random() < 0.40
         hist = (
-            self._pick_historical_candidate(resolved_project, equipment, used)
+            self._pick_historical_candidate(resolved_project, eq_choices, used)
             if use_history
             else None
         )
@@ -492,7 +518,7 @@ class InterventionGenerator:
             is_hardware = _is_hardware_text(issue, intervention, resolved_equipment)
             time_minutes = self.sample_time(complexity)
         else:
-            template = self._pick_template(resolved_project, equipment, used)
+            template = self._pick_template(resolved_project, eq_hint, used)
             resolved_equipment = self._resolve_equipment(
                 resolved_project,
                 equipment,
@@ -528,10 +554,10 @@ class InterventionGenerator:
         *,
         date_code: str,
         programmer: str,
-        project: str,
-        family: str,
+        project: str | list[str],
+        family: str | list[str],
         shift: str,
-        equipment: str,
+        equipment: str | list[str],
         use_all_families: bool = False,
         use_all_equipment: bool = False,
         existing_rows: list[InterventionRow] | None = None,

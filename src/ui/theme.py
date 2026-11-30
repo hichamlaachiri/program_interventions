@@ -73,8 +73,74 @@ QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDateEdit:focus {
 }
 
 QComboBox::drop-down, QDateEdit::drop-down {
-    border: none;
-    width: 24px;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 26px;
+    border-left: 1px solid #334155;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    background-color: #162033;
+}
+
+QComboBox::down-arrow, QDateEdit::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 6px solid #93c5fd;
+}
+
+QPushButton#MultiSelectButton {
+    background-color: #0b1220;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 6px 10px;
+    min-height: 20px;
+    text-align: left;
+    font-weight: 500;
+}
+
+QPushButton#MultiSelectButton:hover {
+    border-color: #60a5fa;
+    background-color: #0f172a;
+}
+
+QFrame#MultiSelectPopup {
+    background-color: #162033;
+    border: 1px solid #475569;
+    border-radius: 8px;
+}
+
+QListWidget#MultiSelectList {
+    background-color: #0b1220;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 4px;
+    outline: 0;
+}
+
+QListWidget#MultiSelectList::item {
+    padding: 5px 6px;
+    border-radius: 4px;
+}
+
+QListWidget#MultiSelectList::item:hover {
+    background-color: #1e293b;
+}
+
+QListWidget#MultiSelectList::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+    border: 1px solid #475569;
+    background-color: #0b1220;
+}
+
+QListWidget#MultiSelectList::indicator:checked {
+    background-color: #2563eb;
+    border: 1px solid #60a5fa;
 }
 
 QComboBox QAbstractItemView {

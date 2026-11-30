@@ -42,8 +42,9 @@ from src.excel_service import (
     format_rows_for_sharepoint,
     load_m6_dataset,
 )
-from src.generator import InterventionGenerator, RANDOM_OPTION
+from src.generator import InterventionGenerator
 from src.models import InterventionRow, M6Dataset, format_wk_date, parse_wk_date
+from src.ui.widgets import MultiSelectComboBox
 
 
 PREVIEW_COLUMNS = [
@@ -199,15 +200,14 @@ class MainWindow(QMainWindow):
         grid.addWidget(shift_lbl, 0, 2)
         grid.addWidget(self.shift_combo, 1, 2)
 
-        # Row 2: Project, Family (+ All Families toggle), Equipment (+ All Equipment toggle)
-        proj_lbl = QLabel("Project")
+        # Row 2: Project (Multi-Select), Family (Multi-Select + All toggle), Equipment (Multi-Select + All toggle)
+        proj_lbl = QLabel("Project (Multi-select)")
         proj_lbl.setObjectName("FieldLabel")
-        self.project_combo = QComboBox()
-        self.project_combo.setEditable(True)
-        self.project_combo.currentTextChanged.connect(self._on_project_changed)
+        self.project_combo = MultiSelectComboBox(placeholder="All Projects (Random)")
+        self.project_combo.selectionChanged.connect(self._on_project_changed)
 
         fam_header = QHBoxLayout()
-        fam_lbl = QLabel("Family")
+        fam_lbl = QLabel("Family (Multi-select)")
         fam_lbl.setObjectName("FieldLabel")
         self.all_families_chk = QCheckBox("All Families")
         self.all_families_chk.toggled.connect(self._refresh_family_options)
@@ -215,11 +215,10 @@ class MainWindow(QMainWindow):
         fam_header.addStretch(1)
         fam_header.addWidget(self.all_families_chk)
 
-        self.family_combo = QComboBox()
-        self.family_combo.setEditable(True)
+        self.family_combo = MultiSelectComboBox(placeholder="All Families (Random)")
 
         eq_header = QHBoxLayout()
-        eq_lbl = QLabel("Equipment")
+        eq_lbl = QLabel("Equipment (Multi-select)")
         eq_lbl.setObjectName("FieldLabel")
         self.all_equipment_chk = QCheckBox("All Equipment")
         self.all_equipment_chk.toggled.connect(self._refresh_equipment_options)
@@ -227,8 +226,7 @@ class MainWindow(QMainWindow):
         eq_header.addStretch(1)
         eq_header.addWidget(self.all_equipment_chk)
 
-        self.equipment_combo = QComboBox()
-        self.equipment_combo.setEditable(True)
+        self.equipment_combo = MultiSelectComboBox(placeholder="All Equipment (Random)")
 
         grid.addWidget(proj_lbl, 2, 0)
         grid.addWidget(self.project_combo, 3, 0)
@@ -345,12 +343,16 @@ class MainWindow(QMainWindow):
             self.dataset.shifts,
             preferred=self.settings.get("last_shift", ""),
         )
-        project_items = [*self.dataset.projects, "All"]
-        self._set_combo_items(
-            self.project_combo,
-            project_items,
-            preferred=self.settings.get("last_project", "JLR"),
-        )
+        self.project_combo.set_items(self.dataset.projects, preserve_selection=True)
+        if not self.project_combo.selected_items():
+            saved_projects = self.settings.get("last_projects")
+            if isinstance(saved_projects, list) and saved_projects:
+                self.project_combo.set_selected_items(saved_projects)
+            else:
+                legacy_proj = str(self.settings.get("last_project", "")).strip()
+                if legacy_proj and legacy_proj.lower() != "all":
+                    self.project_combo.set_selected_items([legacy_proj])
+
         self._refresh_family_options()
         self._refresh_equipment_options()
 
@@ -370,23 +372,47 @@ class MainWindow(QMainWindow):
             combo.setCurrentIndex(0)
         combo.blockSignals(False)
 
+    @staticmethod
+    def _merge_lists_unique(lists: list[list[str]]) -> list[str]:
+        merged: list[str] = []
+        seen: set[str] = set()
+        for lst in lists:
+            for item in lst:
+                key = item.strip().lower()
+                if key and key not in seen:
+                    seen.add(key)
+                    merged.append(item.strip())
+        return merged
+
     def _refresh_family_options(self) -> None:
-        project = self.project_combo.currentText().strip()
-        if self.all_families_chk.isChecked() or project.lower() == "all":
+        selected_projects = self.project_combo.selected_items()
+        if self.all_families_chk.isChecked() or not selected_projects:
             families = self.dataset.all_families
         else:
-            families = self.dataset.families_by_project.get(project, self.dataset.all_families)
-        items = [RANDOM_OPTION, *families]
-        self._set_combo_items(self.family_combo, items, preferred=RANDOM_OPTION)
+            families = self._merge_lists_unique(
+                [
+                    self.dataset.families_by_project.get(proj, [])
+                    for proj in selected_projects
+                ]
+            )
+            if not families:
+                families = self.dataset.all_families
+        self.family_combo.set_items(families, preserve_selection=True)
 
     def _refresh_equipment_options(self) -> None:
-        project = self.project_combo.currentText().strip()
-        if self.all_equipment_chk.isChecked() or project.lower() == "all":
+        selected_projects = self.project_combo.selected_items()
+        if self.all_equipment_chk.isChecked() or not selected_projects:
             equipment = self.dataset.all_equipment
         else:
-            equipment = self.dataset.equipment_by_project.get(project, self.dataset.all_equipment)
-        items = [RANDOM_OPTION, *equipment]
-        self._set_combo_items(self.equipment_combo, items, preferred=RANDOM_OPTION)
+            equipment = self._merge_lists_unique(
+                [
+                    self.dataset.equipment_by_project.get(proj, [])
+                    for proj in selected_projects
+                ]
+            )
+            if not equipment:
+                equipment = self.dataset.all_equipment
+        self.equipment_combo.set_items(equipment, preserve_selection=True)
 
     def _update_status_badge(self) -> None:
         if self.dataset.loaded:
@@ -405,7 +431,7 @@ class MainWindow(QMainWindow):
     def _persist_current_settings(self) -> None:
         self.settings["excel_path"] = self.excel_path_edit.text().strip()
         self.settings["last_programmer"] = self.programmer_combo.currentText().strip()
-        self.settings["last_project"] = self.project_combo.currentText().strip()
+        self.settings["last_projects"] = self.project_combo.selected_items()
         self.settings["last_shift"] = self.shift_combo.currentText().strip()
         self.settings["row_count"] = self.row_count_spin.value()
         save_settings(self.settings)
@@ -443,7 +469,7 @@ class MainWindow(QMainWindow):
         finally:
             self._syncing_date = False
 
-    def _on_project_changed(self, _text: str) -> None:
+    def _on_project_changed(self, _selected_projects: list[str]) -> None:
         self._refresh_family_options()
         self._refresh_equipment_options()
 
@@ -491,10 +517,10 @@ class MainWindow(QMainWindow):
             count,
             date_code=self.wk_date_edit.text().strip() or format_wk_date(),
             programmer=self.programmer_combo.currentText().strip() or "HICHAM LACHIRI",
-            project=self.project_combo.currentText().strip() or "JLR",
-            family=self.family_combo.currentText().strip(),
+            project=self.project_combo.selected_items(),
+            family=self.family_combo.selected_items(),
             shift=self.shift_combo.currentText().strip() or "Morning",
-            equipment=self.equipment_combo.currentText().strip(),
+            equipment=self.equipment_combo.selected_items(),
             use_all_families=self.all_families_chk.isChecked(),
             use_all_equipment=self.all_equipment_chk.isChecked(),
             existing_rows=self.preview_rows,
@@ -649,10 +675,10 @@ class MainWindow(QMainWindow):
         replacement = self.generator.generate_one(
             date_code=self.wk_date_edit.text().strip() or format_wk_date(),
             programmer=self.programmer_combo.currentText().strip() or "HICHAM LACHIRI",
-            project=self.project_combo.currentText().strip() or "JLR",
-            family=self.family_combo.currentText().strip(),
+            project=self.project_combo.selected_items(),
+            family=self.family_combo.selected_items(),
             shift=self.shift_combo.currentText().strip() or "Morning",
-            equipment=self.equipment_combo.currentText().strip(),
+            equipment=self.equipment_combo.selected_items(),
             use_all_families=self.all_families_chk.isChecked(),
             use_all_equipment=self.all_equipment_chk.isChecked(),
             used_keys=used_keys,
