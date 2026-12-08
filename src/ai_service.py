@@ -1,0 +1,218 @@
+"""AI rewrite service: converts Moroccan Darija / rough shopfloor notes into short, professional English."""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any
+
+
+PROVIDER_CONFIGS: dict[str, dict[str, str]] = {
+    "Gemini (Google AI Studio)": {
+        "default_model": "gemini-2.5-flash",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/models",
+        "needs_key": "yes",
+    },
+    "Groq (Fast Free Tier)": {
+        "default_model": "llama-3.3-70b-versatile",
+        "base_url": "https://api.groq.com/openai/v1/chat/completions",
+        "needs_key": "yes",
+    },
+    "OpenAI": {
+        "default_model": "gpt-4o-mini",
+        "base_url": "https://api.openai.com/v1/chat/completions",
+        "needs_key": "yes",
+    },
+    "Ollama (Local Offline)": {
+        "default_model": "llama3.2",
+        "base_url": "http://localhost:11434/api/chat",
+        "needs_key": "no",
+    },
+}
+
+DEFAULT_AI_PROVIDER = "Gemini (Google AI Studio)"
+
+SYSTEM_PROMPT = (
+    "You are an automotive wiring-harness shopfloor engineering assistant (M6 Interventions Tracker). "
+    "The user will write a shopfloor issue and/or intervention in Moroccan Darija (Arabizi or Arabic script), "
+    "French, or rough English.\n"
+    "Rewrite them into SHORT, clear, professional industrial English suitable for an Excel tracker.\n"
+    "Rules:\n"
+    "1. Keep Issue Description concise (ideally 4 to 12 words).\n"
+    "2. Keep Intervention / Root Cause Description concise and action-oriented (ideally 5 to 16 words).\n"
+    "3. Preserve exact technical acronyms/terms: ROB, ALS, PFT, BCC, KIT, WinKHM, FocusLock, Focus App, "
+    "QCC, SCADA, C-Marking, Tork, Dackar LED, Press, Extrat BC, C://, Y:\\, .ini, etc.\n"
+    "4. If the user only provides one combined note (and leaves intervention blank), split it logically into "
+    "both 'issue' and 'intervention'.\n"
+    "5. Respond ONLY with a valid JSON object with exact keys: "
+    '{"issue": "...", "intervention": "..."} — no markdown fences, no extra text.'
+)
+
+
+@dataclass
+class AISettings:
+    provider: str = DEFAULT_AI_PROVIDER
+    api_key: str = ""
+    model: str = "gemini-2.5-flash"
+    custom_url: str = ""
+
+
+@dataclass
+class RewriteResult:
+    issue: str
+    intervention: str
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    """Parse JSON object from model output, tolerating markdown code fences."""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if match:
+        parsed = json.loads(match.group(0))
+        if isinstance(parsed, dict):
+            return parsed
+
+    raise ValueError(f"AI returned unexpected format: {text[:200]}")
+
+
+def _build_user_prompt(
+    raw_issue: str,
+    raw_intervention: str,
+    context: dict[str, str] | None = None,
+) -> str:
+    ctx_parts = []
+    if context:
+        for key in ("project", "family", "equipment"):
+            val = context.get(key, "").strip()
+            if val:
+                ctx_parts.append(f"{key.title()}: {val}")
+    ctx_line = f"Context: {', '.join(ctx_parts)}\n" if ctx_parts else ""
+    return (
+        f"{ctx_line}"
+        f"Raw Issue (Darija/notes): {raw_issue.strip() or '(not provided)'}\n"
+        f"Raw Intervention / Root Cause (Darija/notes): {raw_intervention.strip() or '(not provided)'}\n"
+        'Return JSON: {"issue": "...", "intervention": "..."}'
+    )
+
+
+def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int = 30) -> dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return json.loads(body)
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError(f"HTTP {exc.code} from AI provider: {err_body or exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Network error contacting AI provider: {exc.reason}") from exc
+
+
+def _call_gemini(settings: AISettings, user_prompt: str) -> str:
+    if not settings.api_key.strip():
+        raise ValueError("Please set your Gemini API key in AI Settings.")
+    model = settings.model.strip() or "gemini-2.5-flash"
+    base = settings.custom_url.strip() or PROVIDER_CONFIGS["Gemini (Google AI Studio)"]["base_url"]
+    url = f"{base.rstrip('/')}/{model}:generateContent?key={settings.api_key.strip()}"
+    payload = {
+        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        },
+    }
+    resp = _http_post_json(url, payload, {"Content-Type": "application/json"})
+    candidates = resp.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Empty response from Gemini: {resp}")
+    parts = candidates[0].get("content", {}).get("parts") or []
+    if not parts or "text" not in parts[0]:
+        raise RuntimeError(f"Missing text in Gemini response: {resp}")
+    return str(parts[0]["text"])
+
+
+def _call_openai_compatible(settings: AISettings, user_prompt: str) -> str:
+    cfg = PROVIDER_CONFIGS.get(settings.provider, PROVIDER_CONFIGS["OpenAI"])
+    if cfg["needs_key"] == "yes" and not settings.api_key.strip():
+        raise ValueError(f"Please set your API key for {settings.provider} in AI Settings.")
+    url = settings.custom_url.strip() or cfg["base_url"]
+    model = settings.model.strip() or cfg["default_model"]
+    headers = {"Content-Type": "application/json"}
+    if settings.api_key.strip():
+        headers["Authorization"] = f"Bearer {settings.api_key.strip()}"
+    payload = {
+        "model": model,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    resp = _http_post_json(url, payload, headers)
+    choices = resp.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"Empty response from {settings.provider}: {resp}")
+    return str(choices[0]["message"]["content"])
+
+
+def _call_ollama(settings: AISettings, user_prompt: str) -> str:
+    url = settings.custom_url.strip() or PROVIDER_CONFIGS["Ollama (Local Offline)"]["base_url"]
+    model = settings.model.strip() or "llama3.2"
+    payload = {
+        "model": model,
+        "stream": False,
+        "format": "json",
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    resp = _http_post_json(url, payload, {"Content-Type": "application/json"}, timeout=60)
+    message = resp.get("message") or {}
+    if "content" not in message:
+        raise RuntimeError(f"Unexpected Ollama response: {resp}")
+    return str(message["content"])
+
+
+def rewrite_intervention_with_ai(
+    raw_issue: str,
+    raw_intervention: str,
+    settings: AISettings,
+    context: dict[str, str] | None = None,
+) -> RewriteResult:
+    """Rewrite Darija / rough shopfloor notes into short professional English."""
+    if not raw_issue.strip() and not raw_intervention.strip():
+        raise ValueError("Please write at least an Issue or Intervention note in Darija first.")
+
+    user_prompt = _build_user_prompt(raw_issue, raw_intervention, context=context)
+
+    if settings.provider == "Gemini (Google AI Studio)":
+        raw_text = _call_gemini(settings, user_prompt)
+    elif settings.provider == "Ollama (Local Offline)":
+        raw_text = _call_ollama(settings, user_prompt)
+    else:
+        raw_text = _call_openai_compatible(settings, user_prompt)
+
+    data = _extract_json_object(raw_text)
+    issue = str(data.get("issue", "")).strip() or raw_issue.strip()
+    intervention = str(data.get("intervention", "")).strip() or raw_intervention.strip()
+    return RewriteResult(issue=issue, intervention=intervention)

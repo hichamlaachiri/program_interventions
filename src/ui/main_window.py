@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QTimer, QUrl
+from PySide6.QtCore import QDate, QThread, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -30,6 +30,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.ai_service import (
+    AISettings,
+    DEFAULT_AI_PROVIDER,
+    RewriteResult,
+    rewrite_intervention_with_ai,
+)
 from src.config import (
     APP_TITLE,
     DEFAULT_EXCEL_PATH,
@@ -44,10 +50,43 @@ from src.excel_service import (
     format_rows_for_sharepoint,
     load_m6_dataset,
 )
-from src.generator import InterventionGenerator
+from src.generator import InterventionGenerator, _is_hardware_text
 from src.models import InterventionRow, M6Dataset, format_wk_date, parse_wk_date
 from src.sharepoint_excel import is_sharepoint_url
+from src.ui.ai_dialog import AISettingsDialog
 from src.ui.widgets import MultiSelectComboBox
+
+
+class _AIRewriteWorker(QThread):
+    """Background thread for non-blocking AI Darija -> English rewrites."""
+
+    succeeded = Signal(object)  # list[tuple[int | None, RewriteResult]]
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        tasks: list[tuple[int | None, str, str, dict[str, str]]],
+        ai_settings: AISettings,
+    ) -> None:
+        super().__init__()
+        self._tasks = tasks
+        self._ai_settings = ai_settings
+
+    def run(self) -> None:
+        results: list[tuple[int | None, RewriteResult]] = []
+        try:
+            for row_idx, raw_issue, raw_intervention, ctx in self._tasks:
+                res = rewrite_intervention_with_ai(
+                    raw_issue,
+                    raw_intervention,
+                    self._ai_settings,
+                    context=ctx,
+                )
+                results.append((row_idx, res))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(results)
 
 
 PREVIEW_COLUMNS = [
@@ -86,6 +125,13 @@ class MainWindow(QMainWindow):
         else:
             self.dataset = load_m6_dataset(initial_path)
         self.generator = InterventionGenerator(self.dataset)
+        self.ai_settings = AISettings(
+            provider=str(self.settings.get("ai_provider", DEFAULT_AI_PROVIDER)),
+            api_key=str(self.settings.get("ai_api_key", "")),
+            model=str(self.settings.get("ai_model", "gemini-2.5-flash")),
+            custom_url=str(self.settings.get("ai_custom_url", "")),
+        )
+        self._ai_worker: _AIRewriteWorker | None = None
         self.preview_rows: list[InterventionRow] = []
         self._syncing_date = False
         self._updating_table = False
@@ -281,6 +327,57 @@ class MainWindow(QMainWindow):
         ctrl_outer.addLayout(gen_bar)
         root.addWidget(ctrl_card)
 
+        # --- AI Mode Card (Darija -> Short Professional English) ---
+        ai_card = QFrame()
+        ai_card.setObjectName("Card")
+        ai_outer = QVBoxLayout(ai_card)
+        ai_outer.setContentsMargins(14, 10, 14, 10)
+        ai_outer.setSpacing(8)
+
+        ai_header = QHBoxLayout()
+        ai_title = QLabel("AI MODE  —  Write in Darija, Rewrite Short & Professional in English")
+        ai_title.setObjectName("SectionTitle")
+
+        self.ai_mode_chk = QCheckBox("Enable AI Mode")
+        self.ai_mode_chk.setChecked(bool(self.settings.get("ai_mode_enabled", True)))
+        self.ai_mode_chk.toggled.connect(self._on_toggle_ai_mode)
+
+        self.ai_settings_btn = QPushButton("AI Settings")
+        self.ai_settings_btn.clicked.connect(self._on_open_ai_settings)
+
+        ai_header.addWidget(ai_title, 1)
+        ai_header.addWidget(self.ai_mode_chk)
+        ai_header.addWidget(self.ai_settings_btn)
+        ai_outer.addLayout(ai_header)
+
+        self.ai_input_widget = QWidget()
+        ai_inputs = QHBoxLayout(self.ai_input_widget)
+        ai_inputs.setContentsMargins(0, 0, 0, 0)
+        ai_inputs.setSpacing(8)
+
+        self.ai_issue_edit = QLineEdit()
+        self.ai_issue_edit.setPlaceholderText(
+            "Issue (Darija): e.g. printer mabghatch tprinti ticket f ROB 1..."
+        )
+        self.ai_issue_edit.returnPressed.connect(self._on_ai_rewrite_add)
+
+        self.ai_intervention_edit = QLineEdit()
+        self.ai_intervention_edit.setPlaceholderText(
+            "Intervention / Fix (Darija, optional): e.g. bdlt ribbon u restartit spooler..."
+        )
+        self.ai_intervention_edit.returnPressed.connect(self._on_ai_rewrite_add)
+
+        self.ai_rewrite_btn = QPushButton("AI Rewrite && Add Row")
+        self.ai_rewrite_btn.setObjectName("AiButton")
+        self.ai_rewrite_btn.clicked.connect(self._on_ai_rewrite_add)
+
+        ai_inputs.addWidget(self.ai_issue_edit, 1)
+        ai_inputs.addWidget(self.ai_intervention_edit, 1)
+        ai_inputs.addWidget(self.ai_rewrite_btn)
+        ai_outer.addWidget(self.ai_input_widget)
+        self.ai_input_widget.setVisible(self.ai_mode_chk.isChecked())
+        root.addWidget(ai_card)
+
         # --- Generated Preview Card ---
         preview_card = QFrame()
         preview_card.setObjectName("Card")
@@ -292,6 +389,13 @@ class MainWindow(QMainWindow):
         self.preview_title = QLabel("GENERATED PREVIEW (0 rows) — Double-click any cell to edit")
         self.preview_title.setObjectName("SectionTitle")
 
+        self.ai_polish_btn = QPushButton("AI Polish Selected")
+        self.ai_polish_btn.setObjectName("AiButton")
+        self.ai_polish_btn.setToolTip(
+            "Rewrite Issue & Intervention of all checked preview rows into short, professional English"
+        )
+        self.ai_polish_btn.clicked.connect(self._on_ai_polish_selected)
+
         select_all_btn = QPushButton("Select All")
         select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
         deselect_all_btn = QPushButton("Deselect All")
@@ -300,6 +404,7 @@ class MainWindow(QMainWindow):
         clear_btn.clicked.connect(self._on_clear_preview)
 
         preview_header.addWidget(self.preview_title, 1)
+        preview_header.addWidget(self.ai_polish_btn)
         preview_header.addWidget(select_all_btn)
         preview_header.addWidget(deselect_all_btn)
         preview_header.addWidget(clear_btn)
@@ -452,7 +557,169 @@ class MainWindow(QMainWindow):
         self.settings["last_projects"] = self.project_combo.selected_items()
         self.settings["last_shift"] = self.shift_combo.currentText().strip()
         self.settings["row_count"] = self.row_count_spin.value()
+        self.settings["ai_mode_enabled"] = self.ai_mode_chk.isChecked()
+        self.settings["ai_provider"] = self.ai_settings.provider
+        self.settings["ai_api_key"] = self.ai_settings.api_key
+        self.settings["ai_model"] = self.ai_settings.model
+        self.settings["ai_custom_url"] = self.ai_settings.custom_url
         save_settings(self.settings)
+
+    # --- AI Mode Handlers ---
+
+    def _on_toggle_ai_mode(self, checked: bool) -> None:
+        self.ai_input_widget.setVisible(checked)
+        self._persist_current_settings()
+
+    def _on_open_ai_settings(self) -> None:
+        dlg = AISettingsDialog(self.ai_settings, self)
+        if dlg.exec() == AISettingsDialog.DialogCode.Accepted:
+            self.ai_settings = dlg.get_settings()
+            self._persist_current_settings()
+            self.statusBar().showMessage(
+                f"AI Settings saved ({self.ai_settings.provider} / {self.ai_settings.model}).",
+                5000,
+            )
+
+    def _ensure_ai_ready(self) -> bool:
+        if self._ai_worker is not None and self._ai_worker.isRunning():
+            self.statusBar().showMessage("AI rewrite is already running, please wait...", 3000)
+            return False
+        if (
+            self.ai_settings.provider != "Ollama (Local Offline)"
+            and not self.ai_settings.api_key.strip()
+        ):
+            QMessageBox.information(
+                self,
+                "Configure AI Settings",
+                "Please enter your AI API key (Gemini, Groq, or OpenAI) or select Ollama (Local) in AI Settings.",
+            )
+            self._on_open_ai_settings()
+            if (
+                self.ai_settings.provider != "Ollama (Local Offline)"
+                and not self.ai_settings.api_key.strip()
+            ):
+                return False
+        return True
+
+    def _set_ai_busy(self, busy: bool, message: str = "") -> None:
+        self.ai_rewrite_btn.setEnabled(not busy)
+        self.ai_polish_btn.setEnabled(not busy)
+        if busy:
+            self.ai_rewrite_btn.setText("Rewriting...")
+            if message:
+                self.statusBar().showMessage(message)
+        else:
+            self.ai_rewrite_btn.setText("AI Rewrite && Add Row")
+
+    def _on_ai_rewrite_add(self) -> None:
+        raw_issue = self.ai_issue_edit.text().strip()
+        raw_intervention = self.ai_intervention_edit.text().strip()
+        if not raw_issue and not raw_intervention:
+            QMessageBox.information(
+                self,
+                "Empty Input",
+                "Write your Issue and/or Intervention in Darija first, then click 'AI Rewrite & Add Row'.",
+            )
+            self.ai_issue_edit.setFocus()
+            return
+
+        if not self._ensure_ai_ready():
+            return
+
+        proj, fam, eq = self.generator._resolve_coherent_context(  # noqa: SLF001
+            self.project_combo.selected_items(),
+            self.family_combo.selected_items(),
+            self.equipment_combo.selected_items(),
+        )
+        self._pending_ai_context = (proj, fam, eq)
+        tasks = [(None, raw_issue, raw_intervention, {"project": proj, "family": fam, "equipment": eq})]
+
+        self._set_ai_busy(True, "AI Mode: rewriting Darija into short professional English...")
+        self._ai_worker = _AIRewriteWorker(tasks, self.ai_settings)
+        self._ai_worker.succeeded.connect(self._on_ai_worker_succeeded)
+        self._ai_worker.failed.connect(self._on_ai_worker_failed)
+        self._ai_worker.start()
+
+    def _on_ai_polish_selected(self) -> None:
+        checked_indices = [idx for idx, r in enumerate(self.preview_rows) if r.selected]
+        if not checked_indices:
+            QMessageBox.information(
+                self,
+                "No Rows Selected",
+                "Check at least one row in the preview table to polish with AI.",
+            )
+            return
+
+        if not self._ensure_ai_ready():
+            return
+
+        tasks = [
+            (
+                idx,
+                self.preview_rows[idx].issue_description,
+                self.preview_rows[idx].intervention_description,
+                {
+                    "project": self.preview_rows[idx].project,
+                    "family": self.preview_rows[idx].family,
+                    "equipment": self.preview_rows[idx].equipment,
+                },
+            )
+            for idx in checked_indices
+        ]
+        self._set_ai_busy(True, f"AI Mode: polishing {len(tasks)} selected row(s)...")
+        self._ai_worker = _AIRewriteWorker(tasks, self.ai_settings)
+        self._ai_worker.succeeded.connect(self._on_ai_worker_succeeded)
+        self._ai_worker.failed.connect(self._on_ai_worker_failed)
+        self._ai_worker.start()
+
+    def _on_ai_worker_succeeded(self, results: list[tuple[int | None, RewriteResult]]) -> None:
+        self._set_ai_busy(False)
+        added = 0
+        polished = 0
+        for row_idx, res in results:
+            if row_idx is None:
+                proj, fam, eq = getattr(self, "_pending_ai_context", ("JLR", "MEGA 551", "ROB"))
+                is_hw = _is_hardware_text(res.issue, res.intervention, eq)
+                new_row = InterventionRow(
+                    date_code=self.wk_date_edit.text().strip() or format_wk_date(),
+                    programmer=self.programmer_combo.currentText().strip() or "HICHAM LACHIRI",
+                    project=proj,
+                    family=fam,
+                    shift=self.shift_combo.currentText().strip() or "Morning",
+                    equipment=eq,
+                    issue_description=res.issue,
+                    intervention_description=res.intervention,
+                    time_minutes=self.generator.sample_time("medium"),
+                    timing="",
+                    maintenance_resp=self.generator.sample_maintenance_resp(is_hw),
+                    comment="",
+                    selected=True,
+                )
+                self.preview_rows.append(new_row)
+                self.ai_issue_edit.clear()
+                self.ai_intervention_edit.clear()
+                added += 1
+            elif 0 <= row_idx < len(self.preview_rows):
+                self.preview_rows[row_idx].issue_description = res.issue
+                self.preview_rows[row_idx].intervention_description = res.intervention
+                polished += 1
+
+        self._rebuild_table()
+        if added:
+            self.statusBar().showMessage(
+                "AI Mode: rewrote Darija into professional English and added row to preview.",
+                6000,
+            )
+        elif polished:
+            self.statusBar().showMessage(
+                f"AI Mode: polished {polished} checked row(s) in professional English.",
+                6000,
+            )
+
+    def _on_ai_worker_failed(self, error_msg: str) -> None:
+        self._set_ai_busy(False)
+        self.statusBar().showMessage(f"AI rewrite failed: {error_msg}", 8000)
+        QMessageBox.critical(self, "AI Rewrite Error", error_msg)
 
     # --- Date Sync Handlers ---
 

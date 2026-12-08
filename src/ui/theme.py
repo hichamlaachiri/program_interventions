@@ -223,6 +223,24 @@ QPushButton#SharePointButton:hover {
     background-color: #115e59;
 }
 
+QPushButton#AiButton {
+    background-color: #6d28d9;
+    color: #ffffff;
+    border: 1px solid #8b5cf6;
+    padding: 7px 16px;
+    font-size: 13px;
+}
+
+QPushButton#AiButton:hover {
+    background-color: #5b21b6;
+}
+
+QPushButton#AiButton:disabled {
+    background-color: #3b2a5a;
+    color: #94a3b8;
+    border-color: #4c3b6e;
+}
+
 QPushButton#RowActionButton {
     background-color: #1e293b;
     color: #cbd5e1;
