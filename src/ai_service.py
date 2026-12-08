@@ -126,14 +126,24 @@ def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], 
         raise RuntimeError(f"Network error contacting AI provider: {exc.reason}") from exc
 
 
+VERTEX_EXPRESS_BASE_URL = "https://aiplatform.googleapis.com/v1/publishers/google/models"
+
+
 def _call_gemini(settings: AISettings, user_prompt: str) -> str:
-    if not settings.api_key.strip():
+    api_key = settings.api_key.strip()
+    if not api_key:
         raise ValueError("Please set your Gemini API key in AI Settings.")
     model = settings.model.strip() or "gemini-2.5-flash"
-    base = settings.custom_url.strip() or PROVIDER_CONFIGS["Gemini (Google AI Studio)"]["base_url"]
-    url = f"{base.rstrip('/')}/{model}:generateContent?key={settings.api_key.strip()}"
+    if settings.custom_url.strip():
+        base = settings.custom_url.strip()
+    elif api_key.startswith("AQ."):
+        # Vertex AI Express Mode API keys use aiplatform.googleapis.com
+        base = VERTEX_EXPRESS_BASE_URL
+    else:
+        base = PROVIDER_CONFIGS["Gemini (Google AI Studio)"]["base_url"]
+    url = f"{base.rstrip('/')}/{model}:generateContent?key={api_key}"
     payload = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
             "temperature": 0.2,

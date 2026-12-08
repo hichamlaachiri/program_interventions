@@ -54,3 +54,29 @@ def test_rewrite_intervention_with_mocked_gemini() -> None:
         assert mock_post.called
         assert result.issue == "Label printer not printing tickets on ROB 1"
         assert result.intervention == "Replaced thermal ribbon and restarted print spooler"
+
+
+def test_vertex_express_aq_key_routing() -> None:
+    cfg = AISettings(
+        provider="Gemini (Google AI Studio)",
+        api_key="AQ.dummy-vertex-express-key",
+        model="gemini-2.5-flash",
+    )
+    mock_response = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": '{"issue": "FocusLock issue on ROB", "intervention": "Restarted FocusLock service"}'
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    with patch("src.ai_service._http_post_json", return_value=mock_response) as mock_post:
+        result = rewrite_intervention_with_ai("focuslock wa9f", "restartito", cfg)
+        called_url = mock_post.call_args[0][0]
+        assert called_url.startswith("https://aiplatform.googleapis.com/v1/publishers/google/models/")
+        assert result.issue == "FocusLock issue on ROB"
