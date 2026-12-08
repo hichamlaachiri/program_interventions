@@ -180,3 +180,17 @@ def test_append_rows_clones_styles_and_forces_integer_time_format(tmp_path: Path
     assert len(lines) == 2
     assert lines[0].split("\t")[9] == ""
     assert lines[1].split("\t")[9] == ""
+
+
+def test_sharepoint_url_helpers() -> None:
+    from src.sharepoint_excel import is_sharepoint_url, normalize_sharepoint_url
+
+    web_url = (
+        "https://versigent-my.sharepoint.com/personal/younes_aanaba_versigent_com/"
+        "Documents/Programmers%20shopfloor%20interventions%20Tracker.xlsx?web=1"
+    )
+    direct = normalize_sharepoint_url(web_url)
+    assert is_sharepoint_url(web_url) is True
+    assert is_sharepoint_url(r"C:\Users\cnp9bo\Downloads\Tracker.xlsx") is False
+    assert direct.endswith("Programmers%20shopfloor%20interventions%20Tracker.xlsx")
+    assert "?web=1" not in direct

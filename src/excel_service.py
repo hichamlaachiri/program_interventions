@@ -21,6 +21,12 @@ from src.config import (
     TARGET_SHEET_NAME,
 )
 from src.models import HistoricalRecord, InterventionRow, M6Dataset
+from src.sharepoint_excel import (
+    append_rows_to_sharepoint_m6,
+    is_sharepoint_url,
+    normalize_sharepoint_url,
+    read_m6_rows_from_sharepoint,
+)
 
 
 def _merge_unique(primary: Iterable[str], secondary: Iterable[str]) -> list[str]:
@@ -45,8 +51,8 @@ def _clean_cell_str(value: object) -> str:
 
 
 def _parse_numeric_time(value: object) -> int | None:
-    """Extract a positive integer duration in minutes, ignoring datetime.time values."""
-    if value is None or isinstance(value, (bool, time, datetime)):
+    """Extract a positive integer duration in minutes, ignoring datetime/time values."""
+    if value is None or isinstance(value, (bool, time, datetime)) or hasattr(value, "hour"):
         return None
     if isinstance(value, int):
         return value if value >= 1 else None
@@ -99,11 +105,146 @@ def build_seed_dataset(source_path: str = "", error_message: str = "") -> M6Data
     )
 
 
+def _build_dataset_from_rows(
+    raw_rows: list[tuple[object, ...]],
+    last_row: int,
+    source_path: str,
+) -> M6Dataset:
+    """Parse raw 12-column M6 rows into a structured M6Dataset."""
+    found_programmers: list[str] = []
+    found_projects: list[str] = []
+    found_shifts: list[str] = []
+    found_families_by_project: dict[str, list[str]] = {}
+    found_all_families: list[str] = []
+    found_equip_by_project: dict[str, list[str]] = {}
+    found_equip_by_project_family: dict[tuple[str, str], list[str]] = {}
+    found_all_equipment: list[str] = []
+    time_values: list[int] = []
+    records: list[HistoricalRecord] = []
+    non_empty_rows = 0
+
+    for row_vals in raw_rows:
+        padded = list(row_vals[:12]) + [None] * max(0, 12 - len(row_vals))
+        if not any(v is not None and str(v).strip() != "" for v in padded):
+            continue
+
+        non_empty_rows += 1
+        programmer = _clean_cell_str(padded[1])
+        project = _clean_cell_str(padded[2])
+        family = _clean_cell_str(padded[3])
+        shift = _clean_cell_str(padded[4])
+        equipment = _clean_cell_str(padded[5])
+        issue = _clean_cell_str(padded[6])
+        intervention = _clean_cell_str(padded[7])
+        time_minutes = _parse_numeric_time(padded[8])
+        maint = _clean_cell_str(padded[10]).upper() or None
+        if maint not in ("Y", "N"):
+            maint = None
+
+        if programmer:
+            found_programmers.append(programmer)
+        if project:
+            found_projects.append(project)
+        if shift:
+            found_shifts.append(shift)
+        if family:
+            found_all_families.append(family)
+            if project:
+                found_families_by_project.setdefault(project, []).append(family)
+        if equipment:
+            found_all_equipment.append(equipment)
+            if project:
+                found_equip_by_project.setdefault(project, []).append(equipment)
+                if family:
+                    key = (project.lower(), family.lower())
+                    found_equip_by_project_family.setdefault(key, []).append(equipment)
+        if time_minutes is not None:
+            time_values.append(time_minutes)
+
+        if issue and intervention:
+            records.append(
+                HistoricalRecord(
+                    project=project,
+                    family=family,
+                    equipment=equipment,
+                    issue=issue,
+                    intervention=intervention,
+                    time_minutes=time_minutes,
+                    maintenance_resp=maint,
+                )
+            )
+
+    projects = _merge_unique(found_projects, DEFAULT_PROJECTS)
+    programmers = _merge_unique(DEFAULT_PROGRAMMERS, found_programmers)
+    shifts = _merge_unique(DEFAULT_SHIFTS, found_shifts)
+
+    # Trust exact M6 per-project mappings when present in workbook; fallback to seed only if absent
+    families_by_project: dict[str, list[str]] = {}
+    all_families: list[str] = []
+    for proj in projects:
+        if proj in found_families_by_project:
+            proj_fams = _merge_unique(found_families_by_project[proj], [])
+        else:
+            proj_fams = list(SEED_FAMILIES_BY_PROJECT.get(proj, []))
+        families_by_project[proj] = proj_fams
+        all_families = _merge_unique(all_families, proj_fams)
+    all_families = _merge_unique(all_families, found_all_families)
+
+    equipment_by_project: dict[str, list[str]] = {}
+    all_equipment: list[str] = []
+    for proj in projects:
+        if proj in found_equip_by_project:
+            proj_eq = _merge_unique(found_equip_by_project[proj], [])
+        else:
+            proj_eq = list(SEED_EQUIPMENT_BY_PROJECT.get(proj, []))
+        equipment_by_project[proj] = proj_eq
+        all_equipment = _merge_unique(all_equipment, proj_eq)
+    all_equipment = _merge_unique(all_equipment, found_all_equipment)
+    if not all_equipment:
+        all_equipment = list(SEED_ALL_EQUIPMENT)
+
+    equipment_by_project_family: dict[tuple[str, str], list[str]] = {
+        k: _merge_unique(v, []) for k, v in found_equip_by_project_family.items()
+    }
+
+    return M6Dataset(
+        loaded=True,
+        source_path=source_path,
+        last_data_row=last_row,
+        total_rows=non_empty_rows,
+        programmers=programmers,
+        projects=projects,
+        shifts=shifts,
+        families_by_project=families_by_project,
+        all_families=all_families,
+        equipment_by_project=equipment_by_project,
+        equipment_by_project_family=equipment_by_project_family,
+        all_equipment=all_equipment,
+        time_distribution=time_values if time_values else list(DEFAULT_TIME_DISTRIBUTION),
+        historical_records=records,
+        error_message="",
+    )
+
+
 def load_m6_dataset(excel_path: str | Path) -> M6Dataset:
-    """Load existing M6 data, unique dropdown options, and Time distribution."""
-    path_str = str(excel_path)
+    """Load existing M6 data from either a SharePoint URL (via Excel COM) or a local .xlsx file."""
+    path_str = str(excel_path).strip()
+    if not path_str:
+        return build_seed_dataset(source_path="", error_message="No Excel file path or SharePoint URL set.")
+
+    if is_sharepoint_url(path_str):
+        direct_url = normalize_sharepoint_url(path_str)
+        try:
+            raw_rows, last_row = read_m6_rows_from_sharepoint(direct_url)
+            return _build_dataset_from_rows(raw_rows, last_row, direct_url)
+        except Exception as exc:  # noqa: BLE001
+            return build_seed_dataset(
+                source_path=direct_url,
+                error_message=f"Could not load SharePoint workbook: {exc}",
+            )
+
     path = Path(path_str)
-    if not path_str.strip() or not path.exists():
+    if not path.exists():
         return build_seed_dataset(
             source_path=path_str,
             error_message=f"Excel file not found: {path_str}",
@@ -126,120 +267,11 @@ def load_m6_dataset(excel_path: str | Path) -> M6Dataset:
 
         ws = wb[TARGET_SHEET_NAME]
         last_row = find_last_non_empty_row(ws, max_col=12)
-
-        found_programmers: list[str] = []
-        found_projects: list[str] = []
-        found_shifts: list[str] = []
-        found_families_by_project: dict[str, list[str]] = {}
-        found_all_families: list[str] = []
-        found_equip_by_project: dict[str, list[str]] = {}
-        found_equip_by_project_family: dict[tuple[str, str], list[str]] = {}
-        found_all_equipment: list[str] = []
-        time_values: list[int] = []
-        records: list[HistoricalRecord] = []
-        non_empty_rows = 0
-
-        for r in range(2, last_row + 1):
-            row_vals = [ws.cell(row=r, column=c).value for c in range(1, 13)]
-            if not any(v is not None and str(v).strip() != "" for v in row_vals):
-                continue
-
-            non_empty_rows += 1
-            programmer = _clean_cell_str(row_vals[1])
-            project = _clean_cell_str(row_vals[2])
-            family = _clean_cell_str(row_vals[3])
-            shift = _clean_cell_str(row_vals[4])
-            equipment = _clean_cell_str(row_vals[5])
-            issue = _clean_cell_str(row_vals[6])
-            intervention = _clean_cell_str(row_vals[7])
-            time_minutes = _parse_numeric_time(row_vals[8])
-            maint = _clean_cell_str(row_vals[10]).upper() or None
-            if maint not in ("Y", "N"):
-                maint = None
-
-            if programmer:
-                found_programmers.append(programmer)
-            if project:
-                found_projects.append(project)
-            if shift:
-                found_shifts.append(shift)
-            if family:
-                found_all_families.append(family)
-                if project:
-                    found_families_by_project.setdefault(project, []).append(family)
-            if equipment:
-                found_all_equipment.append(equipment)
-                if project:
-                    found_equip_by_project.setdefault(project, []).append(equipment)
-                    if family:
-                        key = (project.lower(), family.lower())
-                        found_equip_by_project_family.setdefault(key, []).append(equipment)
-            if time_minutes is not None:
-                time_values.append(time_minutes)
-
-            if issue and intervention:
-                records.append(
-                    HistoricalRecord(
-                        project=project,
-                        family=family,
-                        equipment=equipment,
-                        issue=issue,
-                        intervention=intervention,
-                        time_minutes=time_minutes,
-                        maintenance_resp=maint,
-                    )
-                )
-
-        projects = _merge_unique(found_projects, DEFAULT_PROJECTS)
-        programmers = _merge_unique(DEFAULT_PROGRAMMERS, found_programmers)
-        shifts = _merge_unique(DEFAULT_SHIFTS, found_shifts)
-
-        # Trust exact M6 per-project mappings when present in workbook; fallback to seed only if absent
-        families_by_project: dict[str, list[str]] = {}
-        all_families: list[str] = []
-        for proj in projects:
-            if proj in found_families_by_project:
-                proj_fams = _merge_unique(found_families_by_project[proj], [])
-            else:
-                proj_fams = list(SEED_FAMILIES_BY_PROJECT.get(proj, []))
-            families_by_project[proj] = proj_fams
-            all_families = _merge_unique(all_families, proj_fams)
-        all_families = _merge_unique(all_families, found_all_families)
-
-        equipment_by_project: dict[str, list[str]] = {}
-        all_equipment: list[str] = []
-        for proj in projects:
-            if proj in found_equip_by_project:
-                proj_eq = _merge_unique(found_equip_by_project[proj], [])
-            else:
-                proj_eq = list(SEED_EQUIPMENT_BY_PROJECT.get(proj, []))
-            equipment_by_project[proj] = proj_eq
-            all_equipment = _merge_unique(all_equipment, proj_eq)
-        all_equipment = _merge_unique(all_equipment, found_all_equipment)
-        if not all_equipment:
-            all_equipment = list(SEED_ALL_EQUIPMENT)
-
-        equipment_by_project_family: dict[tuple[str, str], list[str]] = {
-            k: _merge_unique(v, []) for k, v in found_equip_by_project_family.items()
-        }
-
-        return M6Dataset(
-            loaded=True,
-            source_path=path_str,
-            last_data_row=last_row,
-            total_rows=non_empty_rows,
-            programmers=programmers,
-            projects=projects,
-            shifts=shifts,
-            families_by_project=families_by_project,
-            all_families=all_families,
-            equipment_by_project=equipment_by_project,
-            equipment_by_project_family=equipment_by_project_family,
-            all_equipment=all_equipment,
-            time_distribution=time_values if time_values else list(DEFAULT_TIME_DISTRIBUTION),
-            historical_records=records,
-            error_message="",
-        )
+        raw_rows = [
+            tuple(ws.cell(row=r, column=c).value for c in range(1, 13))
+            for r in range(2, last_row + 1)
+        ]
+        return _build_dataset_from_rows(raw_rows, last_row, path_str)
     finally:
         wb.close()
 
@@ -263,12 +295,16 @@ def append_rows_to_m6(
     excel_path: str | Path,
     rows: list[InterventionRow],
 ) -> list[int]:
-    """Append validated InterventionRow objects to the M6 sheet, cloning last-row styles.
+    """Append validated InterventionRow objects to M6 (SharePoint URL or local .xlsx).
 
     Returns the list of 1-based Excel row numbers that were written.
     """
     if not rows:
         return []
+
+    path_str = str(excel_path).strip()
+    if is_sharepoint_url(path_str):
+        return append_rows_to_sharepoint_m6(path_str, rows)
 
     path = Path(excel_path)
     if not path.exists():

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QUrl
+from PySide6.QtCore import QDate, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -33,17 +33,20 @@ from PySide6.QtWidgets import (
 from src.config import (
     APP_TITLE,
     DEFAULT_EXCEL_PATH,
+    SHAREPOINT_DIRECT_URL,
     SHAREPOINT_URL,
     load_settings,
     save_settings,
 )
 from src.excel_service import (
     append_rows_to_m6,
+    build_seed_dataset,
     format_rows_for_sharepoint,
     load_m6_dataset,
 )
 from src.generator import InterventionGenerator
 from src.models import InterventionRow, M6Dataset, format_wk_date, parse_wk_date
+from src.sharepoint_excel import is_sharepoint_url
 from src.ui.widgets import MultiSelectComboBox
 
 
@@ -74,9 +77,14 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100, 680)
 
         self.settings = load_settings()
-        self.dataset: M6Dataset = load_m6_dataset(
-            self.settings.get("excel_path", DEFAULT_EXCEL_PATH)
-        )
+        initial_path = self.settings.get("excel_path", DEFAULT_EXCEL_PATH)
+        if is_sharepoint_url(initial_path):
+            self.dataset: M6Dataset = build_seed_dataset(
+                source_path=initial_path,
+                error_message="Connecting to SharePoint M6...",
+            )
+        else:
+            self.dataset = load_m6_dataset(initial_path)
         self.generator = InterventionGenerator(self.dataset)
         self.preview_rows: list[InterventionRow] = []
         self._syncing_date = False
@@ -85,6 +93,10 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._populate_controls_from_dataset()
         self._update_status_badge()
+
+        if is_sharepoint_url(initial_path):
+            self.statusBar().showMessage("Connecting to SharePoint M6 via Excel Desktop...")
+            QTimer.singleShot(150, self._on_reload_excel)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -121,25 +133,30 @@ class MainWindow(QMainWindow):
         file_layout.setContentsMargins(12, 10, 12, 10)
         file_layout.setSpacing(8)
 
-        path_lbl = QLabel("Local Excel Tracker:")
+        path_lbl = QLabel("Tracker (SharePoint / Local):")
         path_lbl.setObjectName("FieldLabel")
         self.excel_path_edit = QLineEdit(
             self.settings.get("excel_path", DEFAULT_EXCEL_PATH)
         )
-        self.excel_path_edit.setPlaceholderText(DEFAULT_EXCEL_PATH)
+        self.excel_path_edit.setPlaceholderText(SHAREPOINT_DIRECT_URL)
 
-        self.browse_btn = QPushButton("Browse...")
+        self.use_sp_btn = QPushButton("Use SharePoint")
+        self.use_sp_btn.setToolTip(f"Switch directly to live SharePoint file:\n{SHAREPOINT_DIRECT_URL}")
+        self.use_sp_btn.clicked.connect(self._on_use_sharepoint)
+
+        self.browse_btn = QPushButton("Browse Local...")
         self.browse_btn.clicked.connect(self._on_browse_excel)
 
         self.reload_btn = QPushButton("Reload M6")
         self.reload_btn.clicked.connect(self._on_reload_excel)
 
-        self.sharepoint_btn = QPushButton("Open SharePoint Tracker")
+        self.sharepoint_btn = QPushButton("Open in Browser")
         self.sharepoint_btn.setObjectName("SharePointButton")
         self.sharepoint_btn.clicked.connect(self._on_open_sharepoint)
 
         file_layout.addWidget(path_lbl)
         file_layout.addWidget(self.excel_path_edit, 1)
+        file_layout.addWidget(self.use_sp_btn)
         file_layout.addWidget(self.browse_btn)
         file_layout.addWidget(self.reload_btn)
         file_layout.addWidget(self.sharepoint_btn)
@@ -416,14 +433,15 @@ class MainWindow(QMainWindow):
 
     def _update_status_badge(self) -> None:
         if self.dataset.loaded:
+            mode = "SharePoint M6" if is_sharepoint_url(self.dataset.source_path) else "Local M6"
             self.status_badge.setObjectName("StatusBadgeOk")
             self.status_badge.setText(
-                f"M6 Loaded  •  {self.dataset.total_rows} rows (last row: {self.dataset.last_data_row})"
+                f"{mode} Loaded  •  {self.dataset.total_rows} rows (last row: {self.dataset.last_data_row})"
             )
             self.status_badge.setToolTip(self.dataset.source_path)
         else:
             self.status_badge.setObjectName("StatusBadgeWarn")
-            self.status_badge.setText("Excel not connected  •  Using M6 seed data")
+            self.status_badge.setText("Tracker not connected  •  Using M6 seed data")
             self.status_badge.setToolTip(self.dataset.error_message)
         self.status_badge.style().unpolish(self.status_badge)
         self.status_badge.style().polish(self.status_badge)
@@ -475,9 +493,13 @@ class MainWindow(QMainWindow):
 
     # --- File & SharePoint Handlers ---
 
+    def _on_use_sharepoint(self) -> None:
+        self.excel_path_edit.setText(SHAREPOINT_DIRECT_URL)
+        self._on_reload_excel()
+
     def _on_browse_excel(self) -> None:
         current = self.excel_path_edit.text().strip()
-        start_dir = str(Path(current).parent) if current else ""
+        start_dir = "" if is_sharepoint_url(current) else (str(Path(current).parent) if current else "")
         selected, _ = QFileDialog.getOpenFileName(
             self,
             "Select Programmers shopfloor interventions Tracker.xlsx",
@@ -490,7 +512,12 @@ class MainWindow(QMainWindow):
 
     def _on_reload_excel(self) -> None:
         path = self.excel_path_edit.text().strip()
-        self.dataset = load_m6_dataset(path)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.dataset = load_m6_dataset(path)
+        finally:
+            QApplication.restoreOverrideCursor()
+
         self.generator = InterventionGenerator(self.dataset)
         self._populate_controls_from_dataset()
         self._update_status_badge()
@@ -502,7 +529,7 @@ class MainWindow(QMainWindow):
                 6000,
             )
         else:
-            self.statusBar().showMessage(self.dataset.error_message, 6000)
+            self.statusBar().showMessage(self.dataset.error_message, 8000)
 
     def _on_open_sharepoint(self) -> None:
         QDesktopServices.openUrl(QUrl(SHAREPOINT_URL))
@@ -749,38 +776,48 @@ class MainWindow(QMainWindow):
             )
             return
 
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             written_rows = append_rows_to_m6(excel_path, checked)
         except FileNotFoundError:
+            QApplication.restoreOverrideCursor()
             QMessageBox.critical(
                 self,
                 "File Not Found",
                 f"Could not find Excel file:\n{excel_path}\n\n"
-                "Use 'Browse...' to select your local Programmers shopfloor interventions Tracker.xlsx.",
+                "Use 'Use SharePoint' or 'Browse Local...' to select the tracker.",
             )
             return
-        except PermissionError:
+        except PermissionError as exc:
+            QApplication.restoreOverrideCursor()
             QMessageBox.critical(
                 self,
-                "Excel File Locked",
-                f"Permission denied while saving:\n{excel_path}\n\n"
-                "Please close the workbook in Microsoft Excel and try again.",
+                "Excel File Locked / Read-Only",
+                f"Could not save to:\n{excel_path}\n\n{exc}",
             )
             return
         except Exception as exc:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
             QMessageBox.critical(
                 self,
                 "Save Error",
                 f"Failed to append rows to M6:\n{exc}",
             )
             return
+        finally:
+            if QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
 
         # Remove validated rows from preview and reload M6 stats
         self.preview_rows = [row for row in self.preview_rows if not row.selected]
         self._rebuild_table()
         self._persist_current_settings()
 
-        self.dataset = load_m6_dataset(excel_path)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.dataset = load_m6_dataset(excel_path)
+        finally:
+            QApplication.restoreOverrideCursor()
         self.generator = InterventionGenerator(self.dataset)
         self._update_status_badge()
 

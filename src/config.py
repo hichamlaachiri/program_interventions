@@ -9,13 +9,15 @@ from typing import Any
 APP_TITLE = "M6 Shopfloor Intervention Generator & Tracker"
 TARGET_SHEET_NAME = "M6"
 
-DEFAULT_EXCEL_PATH = (
+SHAREPOINT_DIRECT_URL = (
+    "https://versigent-my.sharepoint.com/personal/younes_aanaba_versigent_com/"
+    "Documents/Programmers%20shopfloor%20interventions%20Tracker.xlsx"
+)
+SHAREPOINT_URL = f"{SHAREPOINT_DIRECT_URL}?web=1"
+LOCAL_FALLBACK_EXCEL_PATH = (
     r"C:\Users\cnp9bo\Downloads\Programmers shopfloor interventions Tracker.xlsx"
 )
-SHAREPOINT_URL = (
-    "https://versigent-my.sharepoint.com/:x:/p/younes_aanaba/"
-    "IQBFW9a1PrPuK3V8QK1YOwTCAS5j1kLZCtifqUIsGBJd-vQ"
-)
+DEFAULT_EXCEL_PATH = SHAREPOINT_DIRECT_URL
 
 # Exact Column Headers in M6 (Columns A to L, 1-indexed)
 M6_HEADERS: list[str] = [
