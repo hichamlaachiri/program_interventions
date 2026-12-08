@@ -53,8 +53,37 @@ from src.excel_service import (
 from src.generator import InterventionGenerator, _is_hardware_text
 from src.models import InterventionRow, M6Dataset, format_wk_date, parse_wk_date
 from src.sharepoint_excel import is_sharepoint_url
+from src.telegram_bot import TelegramConfig, TelegramM6BotRunner, parse_allowed_ids
 from src.ui.ai_dialog import AISettingsDialog
+from src.ui.telegram_dialog import TelegramSettingsDialog
 from src.ui.widgets import MultiSelectComboBox
+
+
+class _TelegramBotThread(QThread):
+    """Background thread running the Telegram Darija Voice-to-M6 Bot."""
+
+    logMessage = Signal(str)
+    rowReceived = Signal(object)  # InterventionRow
+    rowsSaved = Signal(list)  # list[int]
+    botStopped = Signal()
+
+    def __init__(self, runner: TelegramM6BotRunner) -> None:
+        super().__init__()
+        self.runner = runner
+        self.runner.on_log = self.logMessage.emit
+        self.runner.on_row_preview = self.rowReceived.emit
+        self.runner.on_row_saved = self.rowsSaved.emit
+
+    def run(self) -> None:
+        try:
+            self.runner.run_forever()
+        except Exception as exc:  # noqa: BLE001
+            self.logMessage.emit(f"Telegram bot error: {exc}")
+        finally:
+            self.botStopped.emit()
+
+    def stop_bot(self) -> None:
+        self.runner.stop()
 
 
 class _AIRewriteWorker(QThread):
@@ -132,6 +161,14 @@ class MainWindow(QMainWindow):
             custom_url=str(self.settings.get("ai_custom_url", "")),
         )
         self._ai_worker: _AIRewriteWorker | None = None
+        self.tg_allowed_ids_raw: str = str(self.settings.get("telegram_allowed_ids", ""))
+        self.tg_config = TelegramConfig(
+            bot_token=str(self.settings.get("telegram_bot_token", "")),
+            allowed_user_ids=parse_allowed_ids(self.tg_allowed_ids_raw),
+            auto_append=bool(self.settings.get("telegram_auto_append", False)),
+            send_to_desktop_preview=bool(self.settings.get("telegram_desktop_preview", True)),
+        )
+        self._telegram_thread: _TelegramBotThread | None = None
         self.preview_rows: list[InterventionRow] = []
         self._syncing_date = False
         self._updating_table = False
@@ -345,9 +382,19 @@ class MainWindow(QMainWindow):
         self.ai_settings_btn = QPushButton("AI Settings")
         self.ai_settings_btn.clicked.connect(self._on_open_ai_settings)
 
+        self.tg_toggle_btn = QPushButton("Start Telegram Bot")
+        self.tg_toggle_btn.setObjectName("SharePointButton")
+        self.tg_toggle_btn.setToolTip("Listen for Darija voice notes in Telegram -> 1 audio = 1 M6 row")
+        self.tg_toggle_btn.clicked.connect(self._on_toggle_telegram_bot)
+
+        self.tg_settings_btn = QPushButton("TG Settings")
+        self.tg_settings_btn.clicked.connect(self._on_open_telegram_settings)
+
         ai_header.addWidget(ai_title, 1)
         ai_header.addWidget(self.ai_mode_chk)
         ai_header.addWidget(self.ai_settings_btn)
+        ai_header.addWidget(self.tg_toggle_btn)
+        ai_header.addWidget(self.tg_settings_btn)
         ai_outer.addLayout(ai_header)
 
         self.ai_input_widget = QWidget()
@@ -562,7 +609,79 @@ class MainWindow(QMainWindow):
         self.settings["ai_api_key"] = self.ai_settings.api_key
         self.settings["ai_model"] = self.ai_settings.model
         self.settings["ai_custom_url"] = self.ai_settings.custom_url
+        self.settings["telegram_bot_token"] = self.tg_config.bot_token
+        self.settings["telegram_allowed_ids"] = self.tg_allowed_ids_raw
+        self.settings["telegram_auto_append"] = self.tg_config.auto_append
+        self.settings["telegram_desktop_preview"] = self.tg_config.send_to_desktop_preview
         save_settings(self.settings)
+
+    # --- Telegram Voice Bot Handlers ---
+
+    def _on_open_telegram_settings(self) -> None:
+        dlg = TelegramSettingsDialog(self.tg_config, self.tg_allowed_ids_raw, self)
+        if dlg.exec() == TelegramSettingsDialog.DialogCode.Accepted:
+            self.tg_config, self.tg_allowed_ids_raw = dlg.get_config()
+            self._persist_current_settings()
+            self.statusBar().showMessage("Telegram Voice Bot settings saved.", 5000)
+
+    def _on_toggle_telegram_bot(self) -> None:
+        if self._telegram_thread is not None and self._telegram_thread.isRunning():
+            self.tg_toggle_btn.setEnabled(False)
+            self.tg_toggle_btn.setText("Stopping...")
+            self._telegram_thread.stop_bot()
+            self.statusBar().showMessage("Stopping Telegram bot (waiting for poll cycle)...", 4000)
+            return
+
+        if not self.tg_config.bot_token.strip():
+            QMessageBox.information(
+                self,
+                "Configure Telegram Bot",
+                "Paste your Telegram Bot Token (from @BotFather) in TG Settings first.",
+            )
+            self._on_open_telegram_settings()
+            if not self.tg_config.bot_token.strip():
+                return
+
+        if not self._ensure_ai_ready():
+            return
+
+        runner = TelegramM6BotRunner(
+            tg_config=self.tg_config,
+            ai_settings=self.ai_settings,
+            get_dataset=lambda: self.dataset,
+            get_excel_path=lambda: self.excel_path_edit.text().strip(),
+            get_default_programmer=lambda: self.programmer_combo.currentText().strip() or "HICHAM LACHIRI",
+            get_default_shift=lambda: self.shift_combo.currentText().strip() or "Morning",
+        )
+        self._telegram_thread = _TelegramBotThread(runner)
+        self._telegram_thread.logMessage.connect(
+            lambda msg: self.statusBar().showMessage(msg, 7000)
+        )
+        self._telegram_thread.rowReceived.connect(self._on_telegram_row_received)
+        self._telegram_thread.rowsSaved.connect(self._on_telegram_rows_saved)
+        self._telegram_thread.botStopped.connect(self._on_telegram_bot_stopped)
+        self._telegram_thread.start()
+
+        self.tg_toggle_btn.setText("Stop Telegram Bot (Live)")
+        self.statusBar().showMessage("Starting Telegram Darija Voice Bot...", 5000)
+
+    def _on_telegram_row_received(self, row: InterventionRow) -> None:
+        self.preview_rows.append(row)
+        self._rebuild_table()
+        self.statusBar().showMessage(
+            f"Telegram voice row added to preview: {row.project} / {row.family} / {row.equipment}",
+            7000,
+        )
+
+    def _on_telegram_rows_saved(self, written_rows: list[int]) -> None:
+        if written_rows:
+            self.dataset.last_data_row = max(self.dataset.last_data_row, written_rows[-1])
+            self.dataset.total_rows += len(written_rows)
+            self._update_status_badge()
+
+    def _on_telegram_bot_stopped(self) -> None:
+        self.tg_toggle_btn.setEnabled(True)
+        self.tg_toggle_btn.setText("Start Telegram Bot")
 
     # --- AI Mode Handlers ---
 
@@ -1106,5 +1225,8 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._telegram_thread is not None and self._telegram_thread.isRunning():
+            self._telegram_thread.stop_bot()
+            self._telegram_thread.wait(1500)
         self._persist_current_settings()
         super().closeEvent(event)

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
+
+from src.generator import InterventionGenerator, _is_hardware_text
+from src.models import InterventionRow, M6Dataset, format_wk_date
 
 
 PROVIDER_CONFIGS: dict[str, dict[str, str]] = {
@@ -235,3 +239,208 @@ def rewrite_intervention_with_ai(
     issue = str(data.get("issue", "")).strip() or raw_issue.strip()
     intervention = str(data.get("intervention", "")).strip() or raw_intervention.strip()
     return RewriteResult(issue=issue, intervention=intervention)
+
+
+VOICE_TO_ROW_SYSTEM_PROMPT = (
+    "You are helping a shopfloor programmer log an intervention into an Excel tracker (M6) from a "
+    "Moroccan Darija voice message (or text message).\n"
+    "Listen carefully to the audio (or read the text) and extract ALL fields into ONE row.\n"
+    "Rules:\n"
+    "1. Match 'project', 'family', 'equipment', and 'shift' strictly to the exact spelling in the provided "
+    "M6 Catalog whenever possible (e.g. keep 'Evning' if Evening shift, match 'MEGA 551', 'ROB 1', 'C-Marking', "
+    "'Heavy Gauge Area', 'Press 02', etc.).\n"
+    "2. Never mix a family or equipment from one project into another project.\n"
+    "3. Write 'issue' (3-10 words) and 'intervention' (4-12 words) in simple, natural B1-level English — "
+    "like a real technician wrote it quickly, NOT robotic AI corporate language.\n"
+    "4. Keep exact technical acronyms: ROB, ALS, PFT, BCC, KIT, WinKHM, FocusLock, QCC, SCADA, "
+    "C-Marking, Tork, Dackar LED, Press, C://, Y:\\, .ini, etc.\n"
+    "5. 'time_minutes': integer minutes if mentioned in the audio (e.g. '15 d9i9a' -> 15, 'ns sa3a' -> 30, "
+    "'sa3a' -> 60), otherwise null.\n"
+    "6. 'maintenance_resp': 'Y' if maintenance team was involved / hardware repair mentioned, 'N' if not, "
+    "or null if unclear.\n"
+    "7. 'transcript': short 1-sentence summary of what was said.\n"
+    "8. Respond ONLY with a valid JSON object with exact keys: "
+    '{"project": "...", "family": "...", "equipment": "...", "shift": "...", '
+    '"issue": "...", "intervention": "...", "time_minutes": 10, "maintenance_resp": "N", "transcript": "..."}'
+)
+
+
+@dataclass
+class ParsedVoiceRow:
+    row: InterventionRow
+    transcript: str
+
+
+def _call_gemini_parts(
+    settings: AISettings,
+    system_prompt: str,
+    user_parts: list[dict[str, Any]],
+    timeout: int = 45,
+) -> str:
+    api_key = settings.api_key.strip()
+    if not api_key:
+        raise ValueError("Please set your Gemini API key in AI Settings.")
+    model = settings.model.strip() or "gemini-2.5-flash"
+    if settings.custom_url.strip():
+        base = settings.custom_url.strip()
+    elif api_key.startswith("AQ."):
+        base = VERTEX_EXPRESS_BASE_URL
+    else:
+        base = PROVIDER_CONFIGS["Gemini (Google AI Studio)"]["base_url"]
+    url = f"{base.rstrip('/')}/{model}:generateContent?key={api_key}"
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": user_parts}],
+        "generationConfig": {
+            "temperature": 0.15,
+            "responseMimeType": "application/json",
+        },
+    }
+    resp = _http_post_json(url, payload, {"Content-Type": "application/json"}, timeout=timeout)
+    candidates = resp.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Empty response from Gemini: {resp}")
+    parts = candidates[0].get("content", {}).get("parts") or []
+    if not parts or "text" not in parts[0]:
+        raise RuntimeError(f"Missing text in Gemini response: {resp}")
+    return str(parts[0]["text"])
+
+
+def _build_m6_catalog_text(dataset: M6Dataset) -> str:
+    lines = ["M6 Catalog (use exact names from here):"]
+    lines.append(f"- Shifts: {', '.join(dataset.shifts)}")
+    for proj in dataset.projects:
+        fams = dataset.families_by_project.get(proj, [])
+        eqs = dataset.equipment_by_project.get(proj, [])
+        lines.append(
+            f"- Project '{proj}' -> Families: [{', '.join(fams[:30])}] | Equipment: [{', '.join(eqs[:30])}]"
+        )
+    return "\n".join(lines)
+
+
+def _match_case_insensitive(value: str, candidates: list[str]) -> str:
+    needle = value.strip().lower()
+    if not needle:
+        return ""
+    for cand in candidates:
+        if cand.strip().lower() == needle:
+            return cand
+    return ""
+
+
+def parse_voice_or_text_to_m6_row(
+    *,
+    dataset: M6Dataset,
+    ai_settings: AISettings,
+    default_programmer: str = "HICHAM LACHIRI",
+    default_shift: str = "Morning",
+    date_code: str | None = None,
+    audio_bytes: bytes | None = None,
+    audio_mime: str = "audio/ogg",
+    text_message: str = "",
+) -> ParsedVoiceRow:
+    """Convert a Darija voice note (audio_bytes) or text message into a validated M6 InterventionRow."""
+    if not audio_bytes and not text_message.strip():
+        raise ValueError("Either audio_bytes or text_message must be provided.")
+
+    catalog_text = _build_m6_catalog_text(dataset)
+    prompt_text = (
+        f"{catalog_text}\n\n"
+        f"Default shift if not mentioned: {default_shift}\n"
+    )
+    if text_message.strip():
+        prompt_text += f"Message from programmer: {text_message.strip()}\n"
+    else:
+        prompt_text += "Extract the intervention details from the attached Darija audio.\n"
+
+    if audio_bytes:
+        if ai_settings.provider != "Gemini (Google AI Studio)":
+            raise ValueError(
+                "Audio voice recognition requires Gemini (Google AI Studio / Vertex Express) "
+                "selected in AI Settings."
+            )
+        b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+        user_parts: list[dict[str, Any]] = [
+            {"text": prompt_text},
+            {"inlineData": {"mimeType": audio_mime, "data": b64_audio}},
+        ]
+        raw_text = _call_gemini_parts(ai_settings, VOICE_TO_ROW_SYSTEM_PROMPT, user_parts)
+    else:
+        if ai_settings.provider == "Gemini (Google AI Studio)":
+            raw_text = _call_gemini_parts(
+                ai_settings,
+                VOICE_TO_ROW_SYSTEM_PROMPT,
+                [{"text": prompt_text}],
+            )
+        elif ai_settings.provider == "Ollama (Local Offline)":
+            raw_text = _call_ollama(ai_settings, f"{VOICE_TO_ROW_SYSTEM_PROMPT}\n\n{prompt_text}")
+        else:
+            raw_text = _call_openai_compatible(
+                ai_settings, f"{VOICE_TO_ROW_SYSTEM_PROMPT}\n\n{prompt_text}"
+            )
+
+    data = _extract_json_object(raw_text)
+    gen = InterventionGenerator(dataset)
+
+    raw_proj = str(data.get("project") or "").strip()
+    raw_fam = str(data.get("family") or "").strip()
+    raw_eq = str(data.get("equipment") or "").strip()
+    raw_shift = str(data.get("shift") or "").strip()
+
+    matched_proj = _match_case_insensitive(raw_proj, dataset.projects) or raw_proj
+    proj, fam, eq = gen._resolve_coherent_context(  # noqa: SLF001
+        [matched_proj] if matched_proj else [],
+        [raw_fam] if raw_fam else [],
+        [raw_eq] if raw_eq else [],
+    )
+
+    # Normalize shift (map "evening" -> "Evning" if Evning is in dataset shifts)
+    shift_lower = raw_shift.lower()
+    if shift_lower in ("evening", "evning", "soir", "3chiya", "l3chiya"):
+        shift = _match_case_insensitive("Evning", dataset.shifts) or "Evning"
+    elif shift_lower in ("morning", "matin", "sba7", "sbah"):
+        shift = _match_case_insensitive("Morning", dataset.shifts) or "Morning"
+    elif shift_lower in ("admin", "normal"):
+        shift = _match_case_insensitive("Admin", dataset.shifts) or "Admin"
+    else:
+        shift = _match_case_insensitive(raw_shift, dataset.shifts) or default_shift
+
+    issue = str(data.get("issue") or "").strip() or "Shopfloor station issue"
+    intervention = str(data.get("intervention") or "").strip() or "Checked and fixed issue"
+
+    raw_time = data.get("time_minutes")
+    time_minutes: int | None = None
+    if raw_time is not None:
+        try:
+            parsed_t = int(round(float(raw_time)))
+            if parsed_t >= 1:
+                time_minutes = parsed_t
+        except (TypeError, ValueError):
+            time_minutes = None
+    if time_minutes is None:
+        time_minutes = gen.sample_time("medium")
+
+    raw_maint = str(data.get("maintenance_resp") or "").strip().upper()
+    if raw_maint in ("Y", "N"):
+        maint = raw_maint
+    else:
+        maint = gen.sample_maintenance_resp(_is_hardware_text(issue, intervention, eq))
+
+    transcript = str(data.get("transcript") or "").strip()
+
+    row = InterventionRow(
+        date_code=(date_code or format_wk_date()).strip(),
+        programmer=default_programmer.strip() or "HICHAM LACHIRI",
+        project=proj,
+        family=fam,
+        shift=shift,
+        equipment=eq,
+        issue_description=issue,
+        intervention_description=intervention,
+        time_minutes=time_minutes,
+        timing="",  # Strictly blank
+        maintenance_resp=maint,
+        comment="",
+        selected=True,
+    )
+    return ParsedVoiceRow(row=row, transcript=transcript)
