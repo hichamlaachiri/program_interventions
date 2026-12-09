@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass
 
+from src.knowledge_base import SHOPFLOOR_KB_ENTRIES, infer_equipment_group
 from src.models import HistoricalRecord, InterventionRow, M6Dataset
 
 
@@ -509,8 +510,29 @@ class InterventionGenerator:
         categories = _infer_categories_for_context(project, equipment)
         primary_cat = categories[0]
         eq_l = equipment.lower()
+        eq_group = infer_equipment_group(equipment)
 
-        # Prefer templates explicitly matching this equipment
+        # 1. Strongly prefer real shopfloor KB entries matching this exact equipment group
+        if eq_group:
+            kb_group_pool = [
+                InterventionTemplate(
+                    category=entry.category,
+                    issue=entry.issue,
+                    intervention=entry.intervention,
+                    complexity=entry.complexity,
+                    is_hardware=entry.is_hardware,
+                )
+                for entry in SHOPFLOOR_KB_ENTRIES
+                if (
+                    entry.equip_group == eq_group
+                    or (eq_group == "sub" and entry.equip_group in ("sub", "rob"))
+                )
+                and (entry.issue.lower(), entry.intervention.lower()) not in used_keys
+            ]
+            if kb_group_pool and self.rng.random() < 0.78:
+                return self.rng.choice(kb_group_pool)
+
+        # 2. Prefer curated templates explicitly matching this equipment
         eq_matched = [
             t
             for t in CURATED_TEMPLATES
@@ -521,9 +543,22 @@ class InterventionGenerator:
         if eq_matched and self.rng.random() < 0.75:
             return self.rng.choice(eq_matched)
 
+        # 3. Combine curated + KB templates matching primary category
+        all_kb_templates = [
+            InterventionTemplate(
+                category=entry.category,
+                issue=entry.issue,
+                intervention=entry.intervention,
+                complexity=entry.complexity,
+                is_hardware=entry.is_hardware,
+            )
+            for entry in SHOPFLOOR_KB_ENTRIES
+        ]
+        combined = [*CURATED_TEMPLATES, *all_kb_templates]
+
         primary_pool = [
             t
-            for t in CURATED_TEMPLATES
+            for t in combined
             if t.category == primary_cat
             and (t.issue.lower(), t.intervention.lower()) not in used_keys
         ]
@@ -532,7 +567,7 @@ class InterventionGenerator:
 
         allowed_pool = [
             t
-            for t in CURATED_TEMPLATES
+            for t in combined
             if t.category in categories
             and (t.issue.lower(), t.intervention.lower()) not in used_keys
         ]
@@ -541,13 +576,13 @@ class InterventionGenerator:
 
         unused_any = [
             t
-            for t in CURATED_TEMPLATES
+            for t in combined
             if (t.issue.lower(), t.intervention.lower()) not in used_keys
         ]
         if unused_any:
             return self.rng.choice(unused_any)
 
-        return self.rng.choice(CURATED_TEMPLATES)
+        return self.rng.choice(combined)
 
     def generate_one(
         self,
