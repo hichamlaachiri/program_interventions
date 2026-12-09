@@ -7,7 +7,7 @@ so no Azure AD app registration or manual OAuth tokens are required.
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 
 from src.config import TARGET_SHEET_NAME
 from src.models import InterventionRow
@@ -22,9 +22,27 @@ def is_sharepoint_url(value: str) -> bool:
 
 
 def normalize_sharepoint_url(url: str) -> str:
-    """Strip ?web=1 and other query/fragment params so Excel Desktop opens the file directly."""
+    """Convert SharePoint web/Doc.aspx URLs into a direct .xlsx URL for Excel Desktop."""
     parts = urlsplit(url.strip())
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    path = parts.path
+
+    # Handle browser URLs like /:x:/r/personal/<user>/_layouts/15/Doc.aspx?sourcedoc=...&file=Foo.xlsx
+    if "_layouts/15/doc.aspx" in path.lower():
+        qs = parse_qs(parts.query)
+        file_list = qs.get("file") or qs.get("File")
+        if file_list:
+            filename = unquote(file_list[0]).strip()
+            # Strip /:x:/r (or /:x:/p) prefix and /_layouts/15/Doc.aspx suffix
+            site_prefix = path.split("/_layouts/15/", 1)[0]
+            for marker in ("/:x:/r/", "/:x:/p/", "/:x:/s/", "/:x:/g/"):
+                if marker in site_prefix.lower():
+                    idx = site_prefix.lower().index(marker)
+                    site_prefix = "/" + site_prefix[idx + len(marker) :].lstrip("/")
+                    break
+            direct_path = f"{site_prefix.rstrip('/')}/Documents/{quote(filename)}"
+            return urlunsplit((parts.scheme, parts.netloc, direct_path, "", ""))
+
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
 def _extract_filename_from_url(url: str) -> str:

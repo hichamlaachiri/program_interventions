@@ -194,3 +194,10 @@ def test_sharepoint_url_helpers() -> None:
     assert is_sharepoint_url(r"C:\Users\cnp9bo\Downloads\Tracker.xlsx") is False
     assert direct.endswith("Programmers%20shopfloor%20interventions%20Tracker.xlsx")
     assert "?web=1" not in direct
+
+    doc_aspx_url = (
+        "https://versigent-my.sharepoint.com/:x:/r/personal/younes_aanaba_versigent_com/"
+        "_layouts/15/Doc.aspx?sourcedoc=%7BB5D65B45%7D"
+        "&file=Programmers%20shopfloor%20interventions%20Tracker.xlsx&action=default"
+    )
+    assert normalize_sharepoint_url(doc_aspx_url) == direct
