@@ -88,12 +88,18 @@ def _open_sharepoint_workbook(url: str, read_only: bool) -> tuple[Any, Any, bool
     except Exception:  # noqa: BLE001
         pass
 
-    # 2. Launch an isolated background Excel Desktop instance and open the SharePoint URL
+    # 2. Launch an isolated Excel Desktop instance (minimized, NOT hidden, so M365 SSO
+    #    prompts never hang invisibly) and disable macro/alert popups.
     excel = win32com.client.DispatchEx("Excel.Application")
-    excel.Visible = False
+    excel.Visible = True
     excel.DisplayAlerts = False
     try:
+        excel.WindowState = -4140  # xlMinimized
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         excel.AskToUpdateLinks = False
+        excel.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
     except Exception:  # noqa: BLE001
         pass
 
@@ -102,6 +108,7 @@ def _open_sharepoint_workbook(url: str, read_only: bool) -> tuple[Any, Any, bool
             direct_url,
             UpdateLinks=0,
             ReadOnly=read_only,
+            Notify=False,
         )
     except Exception as exc:  # noqa: BLE001
         try:
@@ -111,7 +118,8 @@ def _open_sharepoint_workbook(url: str, read_only: bool) -> tuple[Any, Any, bool
         raise RuntimeError(
             f"Excel Desktop could not open SharePoint file:\n{direct_url}\n\n"
             f"Details: {exc}\n\n"
-            "Make sure you are signed into Microsoft 365 / Versigent in Excel Desktop."
+            "Make sure you are signed into Microsoft 365 / Versigent in Excel Desktop, "
+            "or click 'Browse Local...' to use a local/OneDrive-synced .xlsx copy."
         ) from exc
 
     return excel, wb, True, True

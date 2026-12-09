@@ -86,6 +86,20 @@ class _TelegramBotThread(QThread):
         self.runner.stop()
 
 
+class _LoadDatasetWorker(QThread):
+    """Background thread for loading local or SharePoint M6 dataset without freezing UI."""
+
+    loaded = Signal(object, str)  # (M6Dataset, path)
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self._path = path
+
+    def run(self) -> None:
+        ds = load_m6_dataset(self._path)
+        self.loaded.emit(ds, self._path)
+
+
 class _AIRewriteWorker(QThread):
     """Background thread for non-blocking AI Darija -> English rewrites."""
 
@@ -169,6 +183,7 @@ class MainWindow(QMainWindow):
             send_to_desktop_preview=bool(self.settings.get("telegram_desktop_preview", True)),
         )
         self._telegram_thread: _TelegramBotThread | None = None
+        self._load_worker: _LoadDatasetWorker | None = None
         self.preview_rows: list[InterventionRow] = []
         self._syncing_date = False
         self._updating_table = False
@@ -898,12 +913,34 @@ class MainWindow(QMainWindow):
 
     def _on_reload_excel(self) -> None:
         path = self.excel_path_edit.text().strip()
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            self.dataset = load_m6_dataset(path)
-        finally:
-            QApplication.restoreOverrideCursor()
+        if self._load_worker is not None and self._load_worker.isRunning():
+            self.statusBar().showMessage("Already loading M6 tracker, please wait...", 4000)
+            return
 
+        self.reload_btn.setEnabled(False)
+        self.reload_btn.setText("Loading...")
+        self.use_sp_btn.setEnabled(False)
+        if is_sharepoint_url(path):
+            self.status_badge.setObjectName("StatusBadgeWarn")
+            self.status_badge.setText("Connecting to SharePoint M6...")
+            self.status_badge.style().unpolish(self.status_badge)
+            self.status_badge.style().polish(self.status_badge)
+            self.statusBar().showMessage(
+                "Connecting to SharePoint M6 via Excel Desktop (check taskbar if Microsoft asks to sign in)..."
+            )
+        else:
+            self.statusBar().showMessage(f"Loading local M6 from {path}...")
+
+        self._load_worker = _LoadDatasetWorker(path)
+        self._load_worker.loaded.connect(self._on_dataset_loaded)
+        self._load_worker.start()
+
+    def _on_dataset_loaded(self, dataset: M6Dataset, path: str) -> None:
+        self.reload_btn.setEnabled(True)
+        self.reload_btn.setText("Reload M6")
+        self.use_sp_btn.setEnabled(True)
+
+        self.dataset = dataset
         self.generator = InterventionGenerator(self.dataset)
         self._populate_controls_from_dataset()
         self._update_status_badge()
